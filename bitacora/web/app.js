@@ -22,9 +22,11 @@ const elementos = {
   exportStatus: document.querySelector("#export-status"),
   issueList: document.querySelector("#issue-list"),
   issueCount: document.querySelector("#issue-count"),
+  stateSummary: document.querySelector("#state-summary"),
   listTools: document.querySelector("#list-tools"),
   searchInput: document.querySelector("#search-input"),
   stateFilter: document.querySelector("#state-filter"),
+  syncFilter: document.querySelector("#sync-filter"),
   csvExportButton: document.querySelector("#csv-export-button"),
   lastSync: document.querySelector("#last-sync"),
   pendingCount: document.querySelector("#pending-count"),
@@ -181,7 +183,30 @@ function validarIncidenciaRespaldo(incidencia, contexto) {
   return incidencia;
 }
 
+function adaptarRespaldoCliAnterior(datos) {
+  if (datos?.formato !== "bitacora-cli-respaldo"
+    || !Array.isArray(datos.incidencias) || !Array.isArray(datos.pendientes)) return datos;
+
+  const incidencias = [...datos.incidencias];
+  const ids = new Set(incidencias.map((incidencia) => incidencia?.id));
+  for (const fila of datos.pendientes) {
+    const cambio = fila?.cambio;
+    if (cambio?.accion !== "eliminar" || ids.has(cambio.id)) continue;
+    incidencias.push({
+      id: cambio.id,
+      titulo: cambio.titulo,
+      descripcion: cambio.descripcion,
+      estado: cambio.estado,
+      version: Number.isSafeInteger(cambio.version_base) ? cambio.version_base + 1 : 0,
+      eliminando: true,
+    });
+    ids.add(cambio.id);
+  }
+  return { ...datos, formato: "bitacora-respaldo", incidencias };
+}
+
 function validarRespaldo(datos) {
+  datos = adaptarRespaldoCliAnterior(datos);
   if (!datos || datos.formato !== "bitacora-respaldo" || datos.version !== 1
     || !Array.isArray(datos.incidencias) || !Array.isArray(datos.pendientes)) {
     throw new Error("El archivo no es un respaldo de Bitácora compatible.");
@@ -279,13 +304,32 @@ function obtenerConflicto(pendientes, id) {
   return pendientes.find((fila) => fila.cambio.id === id && fila.conflicto)?.conflicto || null;
 }
 
-function filtrarIncidencias(incidencias) {
+function clasificarSincronizacion(incidencia, pendientes) {
+  const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
+  if (cambios.some((fila) => fila.conflicto)) return "conflicto";
+  if (incidencia.eliminando || cambios.some((fila) => fila.cambio.accion === "eliminar")) {
+    return "eliminando";
+  }
+  return cambios.length ? "pendiente" : "sincronizada";
+}
+
+const ETIQUETAS_SINCRONIZACION = {
+  sincronizada: "Sincronizada",
+  pendiente: "Pendiente de sincronizar",
+  conflicto: "Conflicto",
+  eliminando: "Eliminación pendiente",
+};
+
+function filtrarIncidencias(incidencias, pendientes) {
   const consulta = elementos.searchInput.value.trim().toLocaleLowerCase("es");
   const estadoSeleccionado = elementos.stateFilter.value;
+  const sincronizacionSeleccionada = elementos.syncFilter.value;
   return incidencias.filter((incidencia) => {
     const texto = `${incidencia.titulo}\n${incidencia.descripcion || ""}`.toLocaleLowerCase("es");
     return (!consulta || texto.includes(consulta))
-      && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado);
+      && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado)
+      && (!sincronizacionSeleccionada
+        || clasificarSincronizacion(incidencia, pendientes) === sincronizacionSeleccionada);
   });
 }
 
@@ -300,23 +344,15 @@ async function exportarCsv() {
   try {
     const { incidencias, pendientes } = await leerEstadoLocal();
     incidencias.sort((a, b) => b.actualizada - a.actualizada || a.titulo.localeCompare(b.titulo, "es"));
-    const visibles = filtrarIncidencias(incidencias);
+    const visibles = filtrarIncidencias(incidencias, pendientes);
     const filas = visibles.map((incidencia) => {
-      const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
-      const sincronizacion = cambios.some((fila) => fila.conflicto)
-        ? "Conflicto"
-        : incidencia.eliminando
-          ? "Eliminación pendiente"
-          : cambios.length
-            ? "Pendiente de sincronizar"
-            : "Sincronizada";
       return [
         incidencia.id,
         incidencia.titulo,
         incidencia.descripcion,
         ESTADOS[incidencia.estado] || incidencia.estado,
         incidencia.version,
-        sincronizacion,
+        ETIQUETAS_SINCRONIZACION[clasificarSincronizacion(incidencia, pendientes)],
       ];
     });
     const contenido = [
@@ -350,12 +386,27 @@ async function dibujar() {
   incidencias.sort((a, b) => b.actualizada - a.actualizada || a.titulo.localeCompare(b.titulo, "es"));
   const consulta = elementos.searchInput.value.trim();
   const estadoSeleccionado = elementos.stateFilter.value;
-  const visibles = filtrarIncidencias(incidencias);
+  const syncSeleccionada = elementos.syncFilter.value;
+  const visibles = filtrarIncidencias(incidencias, pendientes);
   elementos.issueList.replaceChildren();
+  elementos.stateSummary.hidden = incidencias.length === 0;
+  const conteosEstado = incidencias.reduce((conteos, incidencia) => {
+    conteos[incidencia.estado] = (conteos[incidencia.estado] || 0) + 1;
+    return conteos;
+  }, {});
+  for (const boton of elementos.stateSummary.querySelectorAll("button[data-state]")) {
+    const estado = boton.dataset.state;
+    const seleccionado = estado === estadoSeleccionado;
+    boton.querySelector("strong").textContent = estado
+      ? conteosEstado[estado] || 0
+      : incidencias.length;
+    boton.classList.toggle("is-active", seleccionado);
+    boton.setAttribute("aria-pressed", String(seleccionado));
+  }
   elementos.listTools.hidden = incidencias.length === 0;
   elementos.emptyState.hidden = incidencias.length !== 0;
   elementos.filterEmptyState.hidden = incidencias.length === 0 || visibles.length !== 0;
-  elementos.issueCount.textContent = consulta || estadoSeleccionado
+  elementos.issueCount.textContent = consulta || estadoSeleccionado || syncSeleccionada
     ? `${visibles.length} de ${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`
     : `${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`;
   elementos.csvExportButton.disabled = visibles.length === 0;
@@ -952,7 +1003,8 @@ async function ejecutarSincronizacion() {
     const cola = (await leerTodo("pendientes")).sort((a, b) => a.orden - b.orden);
     const bloqueadas = new Set();
     let hayConflicto = false;
-    for (const fila of cola) {
+    for (const [indice, fila] of cola.entries()) {
+      actualizarEstado("syncing", `Revisando cambio ${indice + 1} de ${cola.length}…`);
       const id = fila.cambio.id;
       if (fila.conflicto) {
         bloqueadas.add(id);
@@ -1033,6 +1085,20 @@ elementos.exportButton.addEventListener("click", exportarRespaldo);
 elementos.csvExportButton.addEventListener("click", exportarCsv);
 elementos.searchInput.addEventListener("input", dibujar);
 elementos.stateFilter.addEventListener("change", dibujar);
+elementos.syncFilter.addEventListener("change", dibujar);
+elementos.stateSummary.addEventListener("click", (evento) => {
+  const boton = evento.target.closest("button[data-state]");
+  if (!boton) return;
+  elementos.stateFilter.value = boton.dataset.state;
+  dibujar();
+});
+document.querySelector("#clear-filters").addEventListener("click", () => {
+  elementos.searchInput.value = "";
+  elementos.stateFilter.value = "";
+  elementos.syncFilter.value = "";
+  dibujar();
+  elementos.searchInput.focus();
+});
 document.querySelector("#server-settings-button").addEventListener("click", abrirConfiguracionServidor);
 document.querySelector("#close-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => elementos.dialog.close());

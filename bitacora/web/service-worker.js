@@ -1,4 +1,4 @@
-const CACHE = "bitacora-shell-v10";
+const CACHE = "bitacora-shell-v15";
 const ARCHIVOS = ["/", "/app.js", "/styles.css", "/manifest.webmanifest"];
 
 self.addEventListener("install", (evento) => {

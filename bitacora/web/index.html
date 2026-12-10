@@ -49,15 +49,23 @@
 
       <section class="list-section" aria-labelledby="list-title">
         <div class="section-heading"><h2 id="list-title">Tu bitácora</h2><span class="count" id="issue-count">0 incidencias</span></div>
+        <div class="state-summary" id="state-summary" role="group" aria-label="Filtrar incidencias por estado" hidden>
+          <button type="button" class="state-summary-chip is-active" data-state="" aria-pressed="true">Todas <strong>0</strong></button>
+          <button type="button" class="state-summary-chip" data-state="abierta" aria-pressed="false">Abiertas <strong>0</strong></button>
+          <button type="button" class="state-summary-chip" data-state="en_curso" aria-pressed="false">En curso <strong>0</strong></button>
+          <button type="button" class="state-summary-chip" data-state="cerrada" aria-pressed="false">Cerradas <strong>0</strong></button>
+        </div>
         <div class="list-tools" id="list-tools" hidden>
           <label class="search-field"><span class="sr-only">Buscar incidencias</span><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Buscar por título o descripción" autocomplete="off"></label>
           <label class="filter-field"><span class="sr-only">Filtrar por estado</span><select id="state-filter"><option value="">Todos los estados</option><option value="abierta">Abiertas</option><option value="en_curso">En curso</option><option value="cerrada">Cerradas</option></select></label>
+          <label class="filter-field"><span class="sr-only">Filtrar por sincronización</span><select id="sync-filter"><option value="">Todos los estados de sincronización</option><option value="sincronizada">Sincronizadas</option><option value="pendiente">Cambios pendientes</option><option value="conflicto">Conflictos</option><option value="eliminando">Eliminaciones pendientes</option></select></label>
           <button class="button button-secondary" id="csv-export-button" type="button">Exportar CSV</button>
         </div>
         <div id="issue-list" class="issue-list" aria-live="polite"></div>
         <div id="filter-empty-state" class="filter-empty-state" hidden>
           <h3>No hay coincidencias</h3>
           <p>Prueba con otro texto o cambia el filtro de estado.</p>
+          <button class="button button-secondary" id="clear-filters" type="button">Limpiar filtros</button>
         </div>
         <div id="empty-state" class="empty-state" hidden>
           <span class="empty-icon" aria-hidden="true">✳</span>

@@ -85,16 +85,21 @@ python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar servidor
 python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar local
 python3 -m bitacora.cliente --db ana.sqlite sincronizar
 python3 -m bitacora.cliente --db ana.sqlite exportar ana-respaldo.json
+python3 -m bitacora.cliente --db ana.sqlite exportar-csv ana.csv --buscar cable --estado abierta
 python3 -m bitacora.cliente --db ana.sqlite restaurar ana-respaldo.json --confirmar
 ```
 
 La opción `local` vuelve a poner la edición o eliminación en la cola con la
 versión actual del servidor como base. `servidor` descarta la cola local de esa
 incidencia y conserva lo que hay en el servidor.
-`exportar` guarda incidencias, operaciones pendientes, conflictos y el cursor
-local en un JSON. `restaurar` valida la copia y reemplaza la base local dentro
-de una transacción; exige `--confirmar` porque elimina el estado actual del
-cliente antes de cargar el respaldo.
+`exportar` guarda incidencias, operaciones pendientes y conflictos en un JSON
+compatible con las copias de la web. `restaurar` también acepta las
+copias creadas desde el navegador; valida el archivo y reemplaza la base local
+dentro de una transacción. El cursor se reinicia para volver a descargar una
+instantánea del servidor seleccionado. Exige `--confirmar` porque elimina el
+estado actual del cliente antes de cargar el respaldo.
+`exportar-csv` genera un CSV que puede abrirse en una hoja de cálculo y admite
+los mismos filtros `--buscar` y `--estado` que `listar`.
 
 | Componente | Responsabilidad |
 | --- | --- |
@@ -138,16 +143,24 @@ También se puede usar **Sincronizar ahora** para reintentar manualmente.
 Si el servidor no responde, la app reintenta automáticamente cada vez más
 espaciado, hasta un minuto entre intentos. Los errores que requieren corregir
 un cambio pendiente se muestran para que no se repitan automáticamente.
+Al procesar una cola, la tarjeta de sincronización indica el cambio que está revisando.
 El pie de la página muestra cuándo fue el último contacto correcto con el
 servidor y conserva esa hora al reiniciar el navegador.
 La lista permite buscar por título o descripción y filtrar por estado; ambos
 filtros funcionan sobre los datos locales y siguen disponibles sin conexión.
+También se puede filtrar por sincronización para ver conflictos, cambios
+pendientes, eliminaciones pendientes o incidencias ya sincronizadas.
+Un resumen muestra los totales por estado; sus contadores aplican el filtro con
+un clic.
+Cuando no hay coincidencias, **Limpiar filtros** restablece ambos controles.
 **Exportar CSV** descarga las incidencias visibles con sus versiones y estado
 de sincronización, siguiendo los filtros activos.
 **Exportar copia** descarga un JSON con las incidencias, los cambios pendientes
 y los conflictos guardados en este dispositivo; se puede generar sin conexión.
 **Restaurar copia** valida ese JSON y reemplaza el estado local tras confirmarlo.
-La cola restaurada se reanuda contra el servidor que esté seleccionado.
+La cola restaurada se reanuda contra el servidor que esté seleccionado. El
+formato también se comparte con los comandos de copia del cliente de terminal.
+La web también acepta copias CLI creadas con la versión anterior del formato.
 
 Si dos dispositivos editan la misma incidencia a partir de versiones distintas,
 la interfaz conserva los cambios locales y muestra una opción para elegir la

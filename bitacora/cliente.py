@@ -1,4 +1,5 @@
 import argparse
+import csv
 from datetime import datetime, timezone
 import http.client
 import json
@@ -89,25 +90,35 @@ def consultar(ruta, buscar=None, estado=None):
 def exportar_respaldo(ruta, destino):
     with transaccion(ruta, ESQUEMA) as db:
         respaldo = {
-            "formato": "bitacora-cli-respaldo",
+            "formato": "bitacora-respaldo",
             "version": 1,
             "generado": datetime.now(timezone.utc).isoformat(),
-            "incidencias": [dict(fila) for fila in db.execute(
-                "SELECT * FROM incidencias ORDER BY id"
-            )],
+            "incidencias": [],
             "pendientes": [
                 {
                     "orden": fila["orden"],
-                    "incidencia_id": fila["incidencia_id"],
                     "cambio": json.loads(fila["cambio"]),
                     "conflicto": json.loads(fila["conflicto"]) if fila["conflicto"] else None,
                 }
                 for fila in db.execute("SELECT * FROM pendientes ORDER BY orden")
             ],
-            "estado_sincronizacion": [dict(fila) for fila in db.execute(
-                "SELECT * FROM estado_sincronizacion ORDER BY clave"
-            )],
         }
+        respaldo["incidencias"] = [dict(fila) for fila in db.execute(
+            "SELECT * FROM incidencias ORDER BY id"
+        )]
+        ids = {incidencia["id"] for incidencia in respaldo["incidencias"]}
+        for fila in respaldo["pendientes"]:
+            cambio = fila["cambio"]
+            if cambio.get("accion") == "eliminar" and cambio["id"] not in ids:
+                respaldo["incidencias"].append({
+                    "id": cambio["id"],
+                    "titulo": cambio["titulo"],
+                    "descripcion": cambio["descripcion"],
+                    "estado": cambio["estado"],
+                    "version": cambio["version_base"] + 1,
+                    "eliminando": True,
+                })
+                ids.add(cambio["id"])
 
     destino = Path(destino)
     if destino.resolve() == Path(ruta).resolve():
@@ -129,13 +140,75 @@ def exportar_respaldo(ruta, destino):
             "pendientes": len(respaldo["pendientes"])}
 
 
+def exportar_csv(ruta, destino, buscar=None, estado=None):
+    datos = consultar(ruta, buscar, estado)
+    por_id = {incidencia["id"]: incidencia for incidencia in datos["incidencias"]}
+    cambios_por_id = {}
+    for fila in datos["pendientes"]:
+        cambios_por_id.setdefault(fila["cambio"]["id"], []).append(fila)
+
+    filas = []
+    for incidencia_id in dict.fromkeys([*por_id, *cambios_por_id]):
+        incidencia = por_id.get(incidencia_id)
+        cambios = cambios_por_id.get(incidencia_id, [])
+        if incidencia is None:
+            cambio = cambios[-1]["cambio"]
+            incidencia = {
+                "id": incidencia_id,
+                "titulo": cambio["titulo"],
+                "descripcion": cambio["descripcion"],
+                "estado": cambio["estado"],
+                "version": cambio["version_base"] + 1,
+            }
+        if any(fila["conflicto"] for fila in cambios):
+            estado_sync = "Conflicto"
+        elif any(fila["cambio"].get("accion") == "eliminar" for fila in cambios):
+            estado_sync = "Eliminación pendiente"
+        elif cambios:
+            estado_sync = "Pendiente de sincronizar"
+        else:
+            estado_sync = "Sincronizada"
+        filas.append((incidencia, estado_sync))
+
+    destino = Path(destino)
+    if destino.resolve() == Path(ruta).resolve():
+        raise ValueError("El archivo CSV debe ser distinto de la base de datos local")
+    temporal = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8-sig", newline="", dir=destino.parent,
+            prefix=f".{destino.name}.", suffix=".tmp", delete=False,
+        ) as archivo:
+            temporal = Path(archivo.name)
+            escritor = csv.writer(archivo, lineterminator="\r\n")
+            escritor.writerow(("ID", "Título", "Descripción", "Estado", "Versión", "Sincronización"))
+            for incidencia, estado_sync in filas:
+                valores = (
+                    incidencia["id"], incidencia["titulo"], incidencia["descripcion"],
+                    dict(abierta="Abierta", en_curso="En curso", cerrada="Cerrada")[incidencia["estado"]],
+                    incidencia["version"], estado_sync,
+                )
+                escritor.writerow([
+                    f"'{valor}" if isinstance(valor, str)
+                    and valor.lstrip().startswith(("=", "+", "-", "@")) else valor
+                    for valor in valores
+                ])
+        os.replace(temporal, destino)
+    finally:
+        if temporal is not None and temporal.exists():
+            temporal.unlink()
+    return {"archivo": str(destino), "incidencias": len(filas)}
+
+
 def validar_respaldo_cli(datos):
-    if (not isinstance(datos, dict) or datos.get("formato") != "bitacora-cli-respaldo"
+    if (not isinstance(datos, dict)
+            or datos.get("formato") not in {"bitacora-respaldo", "bitacora-cli-respaldo"}
             or datos.get("version") != 1
             or not isinstance(datos.get("incidencias"), list)
             or not isinstance(datos.get("pendientes"), list)
-            or not isinstance(datos.get("estado_sincronizacion"), list)):
-        raise ValueError("El archivo no es una copia de Bitácora CLI compatible")
+            or ("estado_sincronizacion" in datos
+                and not isinstance(datos["estado_sincronizacion"], list))):
+        raise ValueError("El archivo no es una copia de Bitácora compatible")
 
     ids = set()
     for incidencia in datos["incidencias"]:
@@ -150,6 +223,8 @@ def validar_respaldo_cli(datos):
             raise ValueError("El respaldo contiene una incidencia inválida") from error
         if type(incidencia.get("version")) is not int or incidencia["version"] < 0:
             raise ValueError("El respaldo contiene una versión de incidencia inválida")
+        if "eliminando" in incidencia and type(incidencia["eliminando"]) is not bool:
+            raise ValueError("El respaldo contiene un indicador de eliminación inválido")
         if incidencia["id"] in ids:
             raise ValueError("El respaldo contiene IDs de incidencia duplicados")
         ids.add(incidencia["id"])
@@ -163,7 +238,7 @@ def validar_respaldo_cli(datos):
             validar_cambio(cambio)
         except (ValueError, TypeError, KeyError) as error:
             raise ValueError("El respaldo contiene una operación inválida") from error
-        if fila.get("incidencia_id") != cambio["id"]:
+        if fila.get("incidencia_id", cambio["id"]) != cambio["id"]:
             raise ValueError("La cola contiene un ID de incidencia incoherente")
         if cambio.get("accion") != "eliminar" and cambio["id"] not in ids:
             raise ValueError("Una operación pendiente no tiene incidencia local")
@@ -192,7 +267,7 @@ def validar_respaldo_cli(datos):
                     raise ValueError("El conflicto no corresponde a la incidencia de la operación")
 
     claves = set()
-    for fila in datos["estado_sincronizacion"]:
+    for fila in datos.get("estado_sincronizacion", []):
         if (not isinstance(fila, dict) or not isinstance(fila.get("clave"), str)
                 or not isinstance(fila.get("valor"), str) or fila["clave"] in claves):
             raise ValueError("El respaldo contiene metadatos de sincronización inválidos")
@@ -218,16 +293,15 @@ def restaurar_respaldo(ruta, origen):
         db.execute("DELETE FROM pendientes")
         db.execute("DELETE FROM estado_sincronizacion")
         for incidencia in datos["incidencias"]:
-            guardar(db, incidencia)
+            if not incidencia.get("eliminando"):
+                guardar(db, incidencia)
         for fila in datos["pendientes"]:
             db.execute(
                 "INSERT INTO pendientes (orden, incidencia_id, cambio, conflicto) VALUES (?, ?, ?, ?)",
-                (fila["orden"], fila["incidencia_id"], json.dumps(fila["cambio"]),
+                (fila["orden"], fila.get("incidencia_id", fila["cambio"]["id"]),
+                 json.dumps(fila["cambio"]),
                  json.dumps(fila["conflicto"]) if fila.get("conflicto") is not None else None),
             )
-        for fila in datos["estado_sincronizacion"]:
-            db.execute("INSERT INTO estado_sincronizacion (clave, valor) VALUES (?, ?)",
-                       (fila["clave"], fila["valor"]))
     return {"restaurado": True, "incidencias": len(datos["incidencias"]),
             "pendientes": len(datos["pendientes"])}
 
@@ -454,6 +528,10 @@ def main():
     listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     exportar = comandos.add_parser("exportar")
     exportar.add_argument("archivo")
+    exportar_csv_parser = comandos.add_parser("exportar-csv")
+    exportar_csv_parser.add_argument("archivo")
+    exportar_csv_parser.add_argument("--buscar", help="busca en títulos y descripciones locales")
+    exportar_csv_parser.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     restaurar = comandos.add_parser("restaurar")
     restaurar.add_argument("archivo")
     restaurar.add_argument("--confirmar", action="store_true", required=True,
@@ -472,6 +550,8 @@ def main():
             resultado = resolver(args.db, args.id, args.usar)
         elif args.comando == "exportar":
             resultado = exportar_respaldo(args.db, args.archivo)
+        elif args.comando == "exportar-csv":
+            resultado = exportar_csv(args.db, args.archivo, args.buscar, args.estado)
         elif args.comando == "restaurar":
             resultado = restaurar_respaldo(args.db, args.archivo)
         else:

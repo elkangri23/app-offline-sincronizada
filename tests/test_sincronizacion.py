@@ -8,7 +8,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
 
-from bitacora.cliente import consultar, editar, pedir, sincronizar
+from bitacora.cliente import (
+    consultar, editar, eliminar, exportar_respaldo, pedir, restaurar_respaldo, sincronizar,
+)
 from bitacora.servidor import API, crear_servidor
 
 
@@ -91,3 +93,34 @@ class SincronizacionTest(unittest.TestCase):
             self.assertEqual(len(resultado["pendientes"]), 1)
             self.assertEqual(resultado["pendientes"][0]["conflicto"]["actual"], remota)
             self.assertCountEqual(pedir(url + "/incidencias"), [remota, independiente])
+
+    def test_eliminacion_offline_llega_al_otro_cliente_como_evento(self):
+        otro = self.ruta / "otro.sqlite"
+        with servir(self.servidor) as url:
+            incidencia = editar(self.cliente, "Se elimina al reconectar")
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+            self.assertEqual(sincronizar(otro, url), "sincronizado")
+
+            eliminar(self.cliente, incidencia["id"])
+            self.assertEqual(consultar(self.cliente)["incidencias"], [])
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+            self.assertEqual(sincronizar(otro, url), "sincronizado")
+            self.assertEqual(consultar(otro)["incidencias"], [])
+
+            pagina = pedir(url + "/eventos?desde=0&limite=10")
+            self.assertEqual([evento["incidencia"] for evento in pagina["eventos"]],
+                             [incidencia | {"version": 1}, None])
+
+    def test_respaldo_restaura_incidencia_y_cola_pendiente(self):
+        incidencia = editar(self.cliente, "Pendiente en el respaldo")
+        respaldo = self.ruta / "cliente.json"
+        restaurado = self.ruta / "restaurado.sqlite"
+
+        exportar_respaldo(self.cliente, respaldo)
+        self.assertTrue(restaurar_respaldo(restaurado, respaldo)["restaurado"])
+        self.assertEqual(consultar(restaurado)["incidencias"], [incidencia])
+        self.assertEqual(len(consultar(restaurado)["pendientes"]), 1)
+
+        with servir(self.servidor) as url:
+            self.assertEqual(sincronizar(restaurado, url), "sincronizado")
+            self.assertEqual(pedir(url + "/incidencias"), [incidencia | {"version": 1}])

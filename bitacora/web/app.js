@@ -38,6 +38,8 @@ const elementos = {
 
 let db;
 let syncInProgress = false;
+let retryDelay = 1000;
+let retryTimer = null;
 let editingId = null;
 
 function abrirBaseDeDatos() {
@@ -460,9 +462,11 @@ async function ejecutarSincronizacion() {
     await guardarInstantanea(cuerpo);
     const restantes = await leerTodo("pendientes");
     hayConflicto = hayConflicto || restantes.some((fila) => fila.conflicto);
+    retryDelay = 1000;
     actualizarEstado(hayConflicto ? "conflict" : "online");
   } catch (error) {
     actualizarEstado("offline", error instanceof TypeError ? "Se reintentará cuando el servidor esté disponible." : error.message);
+    programarReintento();
   } finally {
     syncInProgress = false;
     elementos.syncButton.disabled = false;
@@ -470,7 +474,20 @@ async function ejecutarSincronizacion() {
   }
 }
 
+function programarReintento() {
+  if (retryTimer !== null || !navigator.onLine) return;
+  retryTimer = window.setTimeout(() => {
+    retryTimer = null;
+    sincronizar();
+  }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, 60000);
+}
+
 function sincronizar() {
+  if (retryTimer !== null) {
+    window.clearTimeout(retryTimer);
+    retryTimer = null;
+  }
   if (navigator.locks?.request) {
     return navigator.locks.request("bitacora-sincronizacion", ejecutarSincronizacion);
   }
@@ -489,7 +506,11 @@ elementos.form.addEventListener("submit", guardarFormulario);
 elementos.serverForm.addEventListener("submit", guardarConfiguracionServidor);
 elementos.lanShareInput.addEventListener("change", cambiarCompartirRed);
 window.addEventListener("online", sincronizar);
-window.addEventListener("offline", () => actualizarEstado("offline"));
+window.addEventListener("offline", () => {
+  if (retryTimer !== null) window.clearTimeout(retryTimer);
+  retryTimer = null;
+  actualizarEstado("offline");
+});
 window.addEventListener("focus", sincronizar);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") sincronizar();

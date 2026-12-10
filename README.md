@@ -67,6 +67,8 @@ python3 -m bitacora.servidor --db servidor.sqlite
 python3 -m bitacora.cliente --db ana.sqlite guardar "Impresora desconectada" --descripcion "Revisar el cable"
 python3 -m bitacora.cliente --db ana.sqlite listar
 python3 -m bitacora.cliente --db ana.sqlite listar --buscar cable --estado abierta
+python3 -m bitacora.cliente --db ana.sqlite listar --sincronizacion conflicto
+python3 -m bitacora.cliente --db ana.sqlite listar --orden titulo
 python3 -m bitacora.cliente --db ana.sqlite sincronizar
 python3 -m bitacora.cliente --db otro.sqlite sincronizar
 python3 -m bitacora.cliente --db otro.sqlite listar
@@ -83,15 +85,18 @@ Si `listar` muestra un conflicto, conserva una de las versiones y reintenta:
 ```bash
 python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar servidor
 python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar local
+python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar combinar --estado cerrada
 python3 -m bitacora.cliente --db ana.sqlite sincronizar
 python3 -m bitacora.cliente --db ana.sqlite exportar ana-respaldo.json
-python3 -m bitacora.cliente --db ana.sqlite exportar-csv ana.csv --buscar cable --estado abierta
+python3 -m bitacora.cliente --db ana.sqlite exportar-csv ana.csv --buscar cable --estado abierta --sincronizacion pendiente --orden estado
 python3 -m bitacora.cliente --db ana.sqlite restaurar ana-respaldo.json --confirmar
 ```
 
 La opción `local` vuelve a poner la edición o eliminación en la cola con la
 versión actual del servidor como base. `servidor` descarta la cola local de esa
 incidencia y conserva lo que hay en el servidor.
+`combinar` parte de los campos locales y permite sustituir campos concretos con
+`--titulo`, `--descripcion` o `--estado` antes de volver a publicar.
 `exportar` guarda incidencias, operaciones pendientes y conflictos en un JSON
 compatible con las copias de la web. `restaurar` también acepta las
 copias creadas desde el navegador; valida el archivo y reemplaza la base local
@@ -99,7 +104,28 @@ dentro de una transacción. El cursor se reinicia para volver a descargar una
 instantánea del servidor seleccionado. Exige `--confirmar` porque elimina el
 estado actual del cliente antes de cargar el respaldo.
 `exportar-csv` genera un CSV que puede abrirse en una hoja de cálculo y admite
-los mismos filtros `--buscar` y `--estado` que `listar`.
+los mismos filtros `--buscar`, `--estado` y `--sincronizacion` que `listar`.
+Ambos comandos aceptan `--orden id`, `--orden titulo` o `--orden estado`; el
+orden también se aplica a las filas del CSV y funciona sin conexión.
+
+Para crear una copia consistente de la base compartida del servidor, indica la
+ruta de esa base con `--db` y el destino con `--respaldo`. El servidor puede
+seguir activo mientras se genera; la copia incluye incidencias, eventos y
+claves de idempotencia. El destino debe ser nuevo salvo que se añada
+`--sobrescribir-respaldo`:
+
+```bash
+python3 -m bitacora.servidor --db servidor.sqlite --respaldo copias/servidor.sqlite
+```
+
+Para restaurarla, detén el servidor y reemplaza su archivo SQLite por el
+respaldo. También puedes cargarla en una base nueva para conservar intacto el
+archivo actual; la ruta de destino debe ser nueva:
+
+```bash
+python3 -m bitacora.servidor --restaurar-respaldo copias/servidor.sqlite --db restaurado.sqlite
+python3 -m bitacora.servidor --db restaurado.sqlite
+```
 
 | Componente | Responsabilidad |
 | --- | --- |
@@ -111,13 +137,14 @@ los mismos filtros `--buscar` y `--estado` que `listar`.
 ### Contrato y sincronización
 
 - `GET /incidencias` devuelve una instantánea con `id`, `titulo`, `descripcion`, `estado` y `version`.
+- `GET /salud` identifica el servicio local con `aplicacion: "bitacora"`; el cliente de escritorio lo usa para evitar conectarse a otro proceso que ocupe el puerto 8000.
 - Los títulos admiten hasta 160 caracteres y las descripciones hasta 4 000; el servidor y la CLI aplican los mismos límites que el formulario web.
 - `GET /eventos?solo_cursor=1` devuelve el cursor actual. `GET /eventos?desde=N&limite=500` entrega cambios en orden, con el cursor siguiente y el indicador de última página. Los clientes hacen una instantánea al inicializar o si el cursor deja de ser válido; después aplican solo los eventos nuevos, incluidas las eliminaciones.
 - El servidor conserva los 10 000 eventos más recientes en SQLite. Si un cliente lleva tanto tiempo desconectado que su cursor ya no está en el historial, recibe una respuesta para tomar una nueva instantánea y continuar desde el cursor actual. Las claves de idempotencia se conservan en la tabla de operaciones para aceptar reintentos tardíos.
 - `POST /cambios` recibe `operacion` (UUID estable del envío), `id` (UUID de la incidencia), `titulo`, `descripcion`, `estado` y `version_base` (0 al crear). Devuelve la incidencia confirmada con HTTP 200. Un reenvío idéntico devuelve la confirmación guardada, incluso tras reiniciar el servidor. Una versión base obsoleta devuelve HTTP 409 con la incidencia actual.
 - Para eliminar, el mismo contrato acepta `accion: "eliminar"`. El servidor elimina la incidencia solo si coincide `version_base`, y guarda la confirmación idempotente para tolerar reenvíos. Las ediciones concurrentes devuelven HTTP 409 y quedan visibles para resolverlas desde el cliente web.
 - El cliente guarda la incidencia y su operación en una sola transacción. Envía por orden y retira cada operación tras recibir la confirmación. Si se corta la conexión, la siguiente ejecución de `sincronizar` vuelve a usar el mismo UUID. Cada cliente conserva su cursor de descarga localmente y no vuelve a pedir la instantánea completa en cada sincronización.
-- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. La CLI permite resolverlo eligiendo el servidor o reponiendo la versión local en la cola; la web ofrece esas opciones y un formulario para combinar los campos de ambas versiones.
+- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. La CLI permite elegir el servidor, conservar la versión local o combinar campos; la web ofrece esas opciones desde la tarjeta y un formulario de combinación.
 
 ### Prueba reproducible
 
@@ -146,18 +173,31 @@ un cambio pendiente se muestran para que no se repitan automáticamente.
 Al procesar una cola, la tarjeta de sincronización indica el cambio que está revisando.
 El pie de la página muestra cuándo fue el último contacto correcto con el
 servidor y conserva esa hora al reiniciar el navegador.
-La lista permite buscar por título o descripción y filtrar por estado; ambos
-filtros funcionan sobre los datos locales y siguen disponibles sin conexión.
+La lista permite buscar por ID, título o descripción y filtrar por estado;
+todos los filtros funcionan sobre los datos locales y siguen disponibles sin conexión.
 También se puede filtrar por sincronización para ver conflictos, cambios
 pendientes, eliminaciones pendientes o incidencias ya sincronizadas.
+La lista y el CSV se pueden ordenar por actualización reciente, título o estado;
+la preferencia se guarda en el dispositivo.
+La web muestra hasta 50 incidencias a la vez y permite cargar más; los filtros
+buscan en toda la lista y el CSV exporta todos los resultados filtrados.
+Si se abre la bitácora en varias pestañas del mismo navegador, cada una refresca
+su lista cuando otra cambia los datos locales.
 Un resumen muestra los totales por estado; sus contadores aplican el filtro con
 un clic.
-Cuando no hay coincidencias, **Limpiar filtros** restablece ambos controles.
+Cuando no hay coincidencias, **Limpiar filtros** restablece todos los controles.
 **Exportar CSV** descarga las incidencias visibles con sus versiones y estado
 de sincronización, siguiendo los filtros activos.
+Cada tarjeta permite copiar un enlace que abre la bitácora con la incidencia
+buscada por su ID; la búsqueda se refleja en la dirección y se puede compartir.
+También se puede duplicar una incidencia: abre un formulario nuevo con sus
+campos precargados y crea un ID independiente al guardar.
 **Exportar copia** descarga un JSON con las incidencias, los cambios pendientes
 y los conflictos guardados en este dispositivo; se puede generar sin conexión.
 **Restaurar copia** valida ese JSON y reemplaza el estado local tras confirmarlo.
+El pie de página indica si el navegador puede limpiar el almacenamiento local;
+cuando es compatible, **Proteger datos locales** solicita que lo conserve al
+liberar espacio. Si no concede esa protección, exporta copias con regularidad.
 La cola restaurada se reanuda contra el servidor que esté seleccionado. El
 formato también se comparte con los comandos de copia del cliente de terminal.
 La web también acepta copias CLI creadas con la versión anterior del formato.
@@ -179,8 +219,10 @@ python3 -m bitacora.servidor --db servidor.sqlite
 ```
 
 La primera visita requiere que el servidor esté en marcha. En `localhost`, la
-página y sus recursos se guardan en la caché del navegador para volver a abrir
-la interfaz sin conexión.
+página, los iconos de instalación y sus recursos se guardan en la caché del
+navegador para volver a abrir la interfaz sin conexión.
+En navegadores compatibles aparecerá **Instalar app**; en los demás se puede
+usar la opción de instalación propia del navegador.
 
 ### Usar dos dispositivos en la misma red
 

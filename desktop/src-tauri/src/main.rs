@@ -68,25 +68,49 @@ fn es_servidor_local(url: &str) -> bool {
     matches!(url, "http://127.0.0.1:8000" | "http://localhost:8000")
 }
 
-fn servicio_disponible() -> bool {
+fn consultar_servidor_local(ruta: &str) -> Option<(u16, String)> {
     let direccion = SocketAddr::from(([127, 0, 0, 1], 8000));
     let Ok(mut conexion) = TcpStream::connect_timeout(&direccion, Duration::from_millis(200))
     else {
-        return false;
+        return None;
     };
     let _ = conexion.set_read_timeout(Some(Duration::from_millis(300)));
     if conexion
-        .write_all(b"GET /incidencias HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(format!("GET {ruta} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
         .is_err()
     {
-        return false;
+        return None;
     }
-    let mut respuesta = [0; 32];
-    let Ok(bytes) = conexion.read(&mut respuesta) else {
-        return false;
-    };
-    let estado = String::from_utf8_lossy(&respuesta[..bytes]);
-    estado.starts_with("HTTP/1.0 200") || estado.starts_with("HTTP/1.1 200")
+    let mut respuesta = Vec::new();
+    if conexion.take(4096).read_to_end(&mut respuesta).is_err() {
+        return None;
+    }
+    let respuesta = String::from_utf8_lossy(&respuesta);
+    let (cabeceras, cuerpo) = respuesta.split_once("\r\n\r\n")?;
+    let codigo = cabeceras.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+    Some((codigo, cuerpo.to_string()))
+}
+
+fn servicio_disponible() -> bool {
+    match consultar_servidor_local("/salud") {
+        Some((200, cuerpo)) => {
+            cuerpo.contains("\"aplicacion\": \"bitacora\"")
+                || cuerpo.contains("\"aplicacion\":\"bitacora\"")
+        }
+        Some((404, _)) => {
+            let Some((200, cuerpo)) = consultar_servidor_local("/incidencias") else {
+                return false;
+            };
+            let cuerpo = cuerpo.trim();
+            cuerpo == "[]" || (cuerpo.starts_with('[')
+                && cuerpo.contains("\"id\"")
+                && cuerpo.contains("\"titulo\"")
+                && cuerpo.contains("\"descripcion\"")
+                && cuerpo.contains("\"estado\"")
+                && cuerpo.contains("\"version\""))
+        }
+        _ => false,
+    }
 }
 
 fn esperar_puerto(archivo: &Path) -> Option<Vec<String>> {

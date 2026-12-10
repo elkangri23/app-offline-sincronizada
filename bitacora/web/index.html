@@ -6,6 +6,8 @@
     <meta name="theme-color" content="#f4f2eb">
     <meta name="description" content="Bitácora de incidencias que puedes usar y sincronizar sin conexión.">
     <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="icon" type="image/svg+xml" href="/icon.svg">
+    <link rel="apple-touch-icon" href="/icon-192.png">
     <link rel="stylesheet" href="/styles.css">
     <title>Bitácora · incidencias</title>
     <script src="/app.js" defer></script>
@@ -32,6 +34,7 @@
           <div class="intro-actions">
             <button class="button button-secondary" id="import-button" type="button">Restaurar copia</button>
             <button class="button button-secondary" id="export-button" type="button">Exportar copia</button>
+            <button class="button button-secondary" id="install-button" type="button" hidden>Instalar app</button>
             <button class="button button-primary" id="new-button" type="button"><span aria-hidden="true">＋</span> Nueva incidencia</button>
             <input id="import-file" type="file" accept="application/json,.json" hidden>
           </div>
@@ -56,12 +59,14 @@
           <button type="button" class="state-summary-chip" data-state="cerrada" aria-pressed="false">Cerradas <strong>0</strong></button>
         </div>
         <div class="list-tools" id="list-tools" hidden>
-          <label class="search-field"><span class="sr-only">Buscar incidencias</span><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Buscar por título o descripción" autocomplete="off"></label>
+          <label class="search-field"><span class="sr-only">Buscar incidencias</span><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Buscar por ID, título o descripción" autocomplete="off"></label>
           <label class="filter-field"><span class="sr-only">Filtrar por estado</span><select id="state-filter"><option value="">Todos los estados</option><option value="abierta">Abiertas</option><option value="en_curso">En curso</option><option value="cerrada">Cerradas</option></select></label>
           <label class="filter-field"><span class="sr-only">Filtrar por sincronización</span><select id="sync-filter"><option value="">Todos los estados de sincronización</option><option value="sincronizada">Sincronizadas</option><option value="pendiente">Cambios pendientes</option><option value="conflicto">Conflictos</option><option value="eliminando">Eliminaciones pendientes</option></select></label>
+          <label class="filter-field"><span class="sr-only">Ordenar incidencias</span><select id="sort-filter"><option value="recientes">Más recientes</option><option value="titulo_asc">Título A–Z</option><option value="titulo_desc">Título Z–A</option><option value="estado">Estado</option></select></label>
           <button class="button button-secondary" id="csv-export-button" type="button">Exportar CSV</button>
         </div>
         <div id="issue-list" class="issue-list" aria-live="polite"></div>
+        <div class="load-more-control"><button class="button button-secondary" id="load-more-button" type="button" hidden>Mostrar más incidencias</button></div>
         <div id="filter-empty-state" class="filter-empty-state" hidden>
           <h3>No hay coincidencias</h3>
           <p>Prueba con otro texto o cambia el filtro de estado.</p>
@@ -75,7 +80,12 @@
         </div>
       </section>
 
-      <footer class="footer"><span>Los cambios se guardan primero en este dispositivo.</span><span id="last-sync" role="status" aria-live="polite">Último contacto correcto: aún no realizado</span><span id="pending-count">Todo al día</span></footer>
+      <footer class="footer">
+        <span>Los cambios se guardan primero en este dispositivo.</span>
+        <span id="last-sync" role="status" aria-live="polite">Último contacto correcto: aún no realizado</span>
+        <span id="pending-count">Todo al día</span>
+        <span class="storage-control"><span id="storage-status" role="status" aria-live="polite">Comprobando almacenamiento local…</span><button class="text-button" id="storage-persist-button" type="button" hidden>Proteger datos locales</button></span>
+      </footer>
     </main>
 
     <dialog id="issue-dialog" class="dialog">

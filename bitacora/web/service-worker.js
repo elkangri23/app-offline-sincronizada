@@ -1,5 +1,9 @@
-const CACHE = "bitacora-shell-v15";
-const ARCHIVOS = ["/", "/app.js", "/styles.css", "/manifest.webmanifest"];
+const CACHE = "bitacora-shell-v26";
+const ARCHIVOS = [
+  "/", "/app.js", "/styles.css", "/manifest.webmanifest",
+  "/icon.svg", "/icon-192.png", "/icon-512.png",
+];
+const RUTAS_API = new Set(["/salud", "/incidencias", "/cambios", "/eventos"]);
 
 self.addEventListener("install", (evento) => {
   evento.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ARCHIVOS)));
@@ -19,7 +23,7 @@ self.addEventListener("activate", (evento) => {
 self.addEventListener("fetch", (evento) => {
   const url = new URL(evento.request.url);
   if (evento.request.method !== "GET" || url.origin !== self.location.origin) return;
-  if (url.pathname === "/incidencias" || url.pathname === "/cambios") return;
+  if (RUTAS_API.has(url.pathname)) return;
 
   if (evento.request.mode === "navigate") {
     evento.respondWith(fetch(evento.request).catch(async () => {

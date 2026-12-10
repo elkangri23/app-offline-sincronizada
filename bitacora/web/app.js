@@ -19,6 +19,7 @@ const elementos = {
   importButton: document.querySelector("#import-button"),
   importFile: document.querySelector("#import-file"),
   exportButton: document.querySelector("#export-button"),
+  installButton: document.querySelector("#install-button"),
   exportStatus: document.querySelector("#export-status"),
   issueList: document.querySelector("#issue-list"),
   issueCount: document.querySelector("#issue-count"),
@@ -27,9 +28,13 @@ const elementos = {
   searchInput: document.querySelector("#search-input"),
   stateFilter: document.querySelector("#state-filter"),
   syncFilter: document.querySelector("#sync-filter"),
+  sortFilter: document.querySelector("#sort-filter"),
   csvExportButton: document.querySelector("#csv-export-button"),
+  loadMoreButton: document.querySelector("#load-more-button"),
   lastSync: document.querySelector("#last-sync"),
   pendingCount: document.querySelector("#pending-count"),
+  storageStatus: document.querySelector("#storage-status"),
+  storagePersistButton: document.querySelector("#storage-persist-button"),
   emptyState: document.querySelector("#empty-state"),
   filterEmptyState: document.querySelector("#filter-empty-state"),
   dialog: document.querySelector("#issue-dialog"),
@@ -52,6 +57,16 @@ const elementos = {
 };
 
 let db;
+let limiteIncidenciasVisibles = 50;
+let solicitudInstalacion = null;
+let canalActualizaciones = null;
+try {
+  if (typeof BroadcastChannel === "function") {
+    canalActualizaciones = new BroadcastChannel("bitacora-actualizaciones");
+  }
+} catch {
+  canalActualizaciones = null;
+}
 let syncInProgress = false;
 let editingId = null;
 let fusionActiva = null;
@@ -282,7 +297,7 @@ async function importarRespaldo(archivo) {
     await mostrarUltimoContacto();
     elementos.exportStatus.textContent = `Copia restaurada: ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones.`;
     elementos.exportStatus.hidden = false;
-    await dibujar();
+    await dibujar(true);
     sincronizar();
   } catch (error) {
     elementos.exportStatus.textContent = error.message || "No se pudo restaurar la copia.";
@@ -320,17 +335,51 @@ const ETIQUETAS_SINCRONIZACION = {
   eliminando: "Eliminación pendiente",
 };
 
+function ordenarIncidencias(incidencias) {
+  const ordenadas = [...incidencias];
+  const porTitulo = (a, b) => a.titulo.localeCompare(b.titulo, "es", { sensitivity: "base" });
+  if (elementos.sortFilter.value === "titulo_asc") return ordenadas.sort(porTitulo);
+  if (elementos.sortFilter.value === "titulo_desc") return ordenadas.sort((a, b) => porTitulo(b, a));
+  if (elementos.sortFilter.value === "estado") {
+    return ordenadas.sort((a, b) => ESTADOS[a.estado].localeCompare(ESTADOS[b.estado], "es")
+      || porTitulo(a, b));
+  }
+  return ordenadas.sort((a, b) => (b.actualizada || 0) - (a.actualizada || 0) || porTitulo(a, b));
+}
+
 function filtrarIncidencias(incidencias, pendientes) {
   const consulta = elementos.searchInput.value.trim().toLocaleLowerCase("es");
   const estadoSeleccionado = elementos.stateFilter.value;
   const sincronizacionSeleccionada = elementos.syncFilter.value;
   return incidencias.filter((incidencia) => {
-    const texto = `${incidencia.titulo}\n${incidencia.descripcion || ""}`.toLocaleLowerCase("es");
+    const texto = `${incidencia.id}\n${incidencia.titulo}\n${incidencia.descripcion || ""}`.toLocaleLowerCase("es");
     return (!consulta || texto.includes(consulta))
       && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado)
       && (!sincronizacionSeleccionada
         || clasificarSincronizacion(incidencia, pendientes) === sincronizacionSeleccionada);
   });
+}
+
+async function copiarEnlaceIncidencia(id) {
+  const enlace = new URL(location.href);
+  enlace.searchParams.set("buscar", id);
+  const textoEnlace = enlace.toString();
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("El portapapeles no está disponible.");
+    await navigator.clipboard.writeText(textoEnlace);
+    elementos.exportStatus.textContent = "Enlace a la incidencia copiado.";
+    elementos.exportStatus.hidden = false;
+  } catch {
+    window.prompt("Copia el enlace a la incidencia:", textoEnlace);
+  }
+}
+
+function actualizarBusquedaEnUrl() {
+  const url = new URL(location.href);
+  const consulta = elementos.searchInput.value.trim();
+  if (consulta) url.searchParams.set("buscar", consulta);
+  else url.searchParams.delete("buscar");
+  history.replaceState(null, "", url);
 }
 
 function campoCsv(valor) {
@@ -342,9 +391,8 @@ function campoCsv(valor) {
 async function exportarCsv() {
   elementos.csvExportButton.disabled = true;
   try {
-    const { incidencias, pendientes } = await leerEstadoLocal();
-    incidencias.sort((a, b) => b.actualizada - a.actualizada || a.titulo.localeCompare(b.titulo, "es"));
-    const visibles = filtrarIncidencias(incidencias, pendientes);
+    const { incidencias: filasIncidencias, pendientes } = await leerEstadoLocal();
+    const visibles = filtrarIncidencias(ordenarIncidencias(filasIncidencias), pendientes);
     const filas = visibles.map((incidencia) => {
       return [
         incidencia.id,
@@ -378,12 +426,12 @@ async function exportarCsv() {
   }
 }
 
-async function dibujar() {
-  const [incidencias, pendientes] = await Promise.all([
+async function dibujar(notificarOtrasPestanas = false) {
+  const [filasIncidencias, pendientes] = await Promise.all([
     leerTodo("incidencias"),
     leerTodo("pendientes"),
   ]);
-  incidencias.sort((a, b) => b.actualizada - a.actualizada || a.titulo.localeCompare(b.titulo, "es"));
+  const incidencias = ordenarIncidencias(filasIncidencias);
   const consulta = elementos.searchInput.value.trim();
   const estadoSeleccionado = elementos.stateFilter.value;
   const syncSeleccionada = elementos.syncFilter.value;
@@ -410,6 +458,11 @@ async function dibujar() {
     ? `${visibles.length} de ${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`
     : `${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`;
   elementos.csvExportButton.disabled = visibles.length === 0;
+  const mostradas = Math.min(visibles.length, limiteIncidenciasVisibles);
+  elementos.loadMoreButton.hidden = visibles.length <= mostradas;
+  if (!elementos.loadMoreButton.hidden) {
+    elementos.loadMoreButton.textContent = `Mostrar ${Math.min(50, visibles.length - mostradas)} más`;
+  }
 
   const conflictos = pendientes.filter((fila) => fila.conflicto).length;
   elementos.pendingCount.textContent = conflictos
@@ -418,9 +471,10 @@ async function dibujar() {
       ? `${pendientes.length} ${pendientes.length === 1 ? "cambio pendiente" : "cambios pendientes"}`
       : "Todo al día";
 
-  for (const incidencia of visibles) {
+  for (const incidencia of visibles.slice(0, limiteIncidenciasVisibles)) {
     elementos.issueList.append(crearTarjeta(incidencia, pendientes));
   }
+  if (notificarOtrasPestanas) canalActualizaciones?.postMessage("actualizar");
 }
 
 function crearTarjeta(incidencia, pendientes) {
@@ -441,6 +495,16 @@ function crearTarjeta(incidencia, pendientes) {
     eliminar.addEventListener("click", () => eliminarIncidencia(incidencia));
     acciones.append(editar, eliminar);
   }
+  if (!eliminando) {
+    const duplicar = crear("button", "text-button", "Duplicar");
+    duplicar.type = "button";
+    duplicar.addEventListener("click", () => abrirFormulario(incidencia, true));
+    acciones.append(duplicar);
+  }
+  const copiar = crear("button", "text-button", "Copiar enlace");
+  copiar.type = "button";
+  copiar.addEventListener("click", () => copiarEnlaceIncidencia(incidencia.id));
+  acciones.append(copiar);
   filaSuperior.append(estado, acciones);
 
   const titulo = crear("h3", "", incidencia.titulo);
@@ -524,19 +588,23 @@ async function eliminarIncidencia(incidencia) {
     incidencias.put({ ...actual, eliminando: true, version: cambio.version_base + 1, actualizada: Date.now() });
     pendientes.add({ cambio, conflicto: null });
     await terminado;
-    await dibujar();
+    await dibujar(true);
     sincronizar();
   } catch (error) {
     actualizarEstado("offline", error.message || "No se pudo preparar la eliminación.");
   }
 }
 
-async function abrirFormulario(incidencia = null) {
+async function abrirFormulario(incidencia = null, duplicar = false) {
   fusionActiva = null;
   elementos.mergeHelp.hidden = true;
-  editingId = incidencia?.id || null;
-  elementos.dialogTitle.textContent = incidencia ? "Editar incidencia" : "Nueva incidencia";
-  elementos.saveButton.textContent = incidencia ? "Guardar cambios" : "Guardar incidencia";
+  editingId = duplicar ? null : incidencia?.id || null;
+  elementos.dialogTitle.textContent = duplicar
+    ? "Duplicar incidencia"
+    : incidencia ? "Editar incidencia" : "Nueva incidencia";
+  elementos.saveButton.textContent = duplicar
+    ? "Crear duplicado"
+    : incidencia ? "Guardar cambios" : "Guardar incidencia";
   elementos.titleInput.value = incidencia?.titulo || "";
   elementos.descriptionInput.value = incidencia?.descripcion || "";
   elementos.stateInput.value = incidencia?.estado || "abierta";
@@ -723,7 +791,7 @@ async function guardarFormulario(evento) {
     pendientes.add({ cambio, conflicto: null });
     await terminado;
     elementos.dialog.close();
-    await dibujar();
+    await dibujar(true);
     sincronizar();
   } catch (error) {
     elementos.formError.textContent = error.message || "No se pudo guardar la incidencia.";
@@ -768,7 +836,7 @@ async function guardarFusion(titulo) {
   fusionActiva = null;
   elementos.mergeHelp.hidden = true;
   elementos.dialog.close();
-  await dibujar();
+  await dibujar(true);
   sincronizar();
 }
 
@@ -791,7 +859,7 @@ async function resolverConflicto(id, opcion, conflicto) {
     if (esEliminacion && !remoto) {
       incidencias.delete(id);
       await terminado;
-      await dibujar();
+      await dibujar(true);
       sincronizar();
       return;
     }
@@ -805,7 +873,7 @@ async function resolverConflicto(id, opcion, conflicto) {
   }
 
   await terminado;
-  await dibujar();
+  await dibujar(true);
   sincronizar();
 }
 
@@ -982,6 +1050,44 @@ function actualizarEstado(estado, detalle = "") {
   }
 }
 
+async function actualizarProteccionAlmacenamiento() {
+  const almacenamiento = navigator.storage;
+  if (!almacenamiento?.persisted || !almacenamiento?.persist) {
+    elementos.storageStatus.textContent = "La protección contra limpieza automática no está disponible.";
+    elementos.storagePersistButton.hidden = true;
+    return;
+  }
+  try {
+    if (await almacenamiento.persisted()) {
+      elementos.storageStatus.textContent = "El navegador conservará estos datos al liberar espacio.";
+      elementos.storagePersistButton.hidden = true;
+    } else {
+      elementos.storageStatus.textContent = "El navegador podría borrar estos datos si necesita espacio.";
+      elementos.storagePersistButton.hidden = false;
+    }
+  } catch {
+    elementos.storageStatus.textContent = "No se pudo consultar la protección del almacenamiento.";
+    elementos.storagePersistButton.hidden = false;
+  }
+}
+
+async function protegerAlmacenamiento() {
+  elementos.storagePersistButton.disabled = true;
+  try {
+    const concedida = await navigator.storage.persist();
+    if (concedida || await navigator.storage.persisted()) {
+      elementos.storageStatus.textContent = "El navegador conservará estos datos al liberar espacio.";
+      elementos.storagePersistButton.hidden = true;
+    } else {
+      elementos.storageStatus.textContent = "No se concedió la protección. Exporta una copia para conservar tus datos.";
+    }
+  } catch {
+    elementos.storageStatus.textContent = "No se pudo activar la protección. Exporta una copia para conservar tus datos.";
+  } finally {
+    elementos.storagePersistButton.disabled = false;
+  }
+}
+
 async function ejecutarSincronizacion() {
   if (syncInProgress) return;
   limpiarReintento();
@@ -1054,7 +1160,7 @@ async function ejecutarSincronizacion() {
   } finally {
     syncInProgress = false;
     elementos.syncButton.disabled = false;
-    await dibujar();
+    await dibujar(true);
     const restantes = await leerTodo("pendientes");
     const hayConflicto = restantes.some((fila) => fila.conflicto);
     if (reintentoAutomatico && navigator.onLine) {
@@ -1082,24 +1188,78 @@ document.querySelector("#sync-button").addEventListener("click", sincronizarPorA
 elementos.importButton.addEventListener("click", () => elementos.importFile.click());
 elementos.importFile.addEventListener("change", () => importarRespaldo(elementos.importFile.files[0]));
 elementos.exportButton.addEventListener("click", exportarRespaldo);
+elementos.installButton.addEventListener("click", async () => {
+  if (!solicitudInstalacion) return;
+  const solicitud = solicitudInstalacion;
+  solicitudInstalacion = null;
+  elementos.installButton.disabled = true;
+  try {
+    await solicitud.prompt();
+    const eleccion = await solicitud.userChoice;
+    elementos.exportStatus.textContent = eleccion.outcome === "accepted"
+      ? "Instalación de Bitácora iniciada."
+      : "Instalación cancelada; puedes seguir usando la aplicación en el navegador.";
+  } catch (error) {
+    elementos.exportStatus.textContent = error.message || "No se pudo iniciar la instalación.";
+  } finally {
+    elementos.exportStatus.hidden = false;
+    elementos.installButton.disabled = false;
+    elementos.installButton.hidden = true;
+  }
+});
+window.addEventListener("beforeinstallprompt", (evento) => {
+  if (window.__TAURI__) return;
+  evento.preventDefault();
+  solicitudInstalacion = evento;
+  elementos.installButton.hidden = false;
+});
+window.addEventListener("appinstalled", () => {
+  solicitudInstalacion = null;
+  elementos.installButton.hidden = true;
+  elementos.exportStatus.textContent = "Bitácora está instalada.";
+  elementos.exportStatus.hidden = false;
+});
 elementos.csvExportButton.addEventListener("click", exportarCsv);
-elementos.searchInput.addEventListener("input", dibujar);
-elementos.stateFilter.addEventListener("change", dibujar);
-elementos.syncFilter.addEventListener("change", dibujar);
+elementos.loadMoreButton.addEventListener("click", () => {
+  limiteIncidenciasVisibles += 50;
+  dibujar();
+});
+elementos.searchInput.addEventListener("input", () => {
+  limiteIncidenciasVisibles = 50;
+  actualizarBusquedaEnUrl();
+  dibujar();
+});
+elementos.stateFilter.addEventListener("change", () => {
+  limiteIncidenciasVisibles = 50;
+  dibujar();
+});
+elementos.syncFilter.addEventListener("change", () => {
+  limiteIncidenciasVisibles = 50;
+  dibujar();
+});
+elementos.sortFilter.addEventListener("change", () => {
+  limiteIncidenciasVisibles = 50;
+  localStorage.setItem("bitacora-orden", elementos.sortFilter.value);
+  dibujar();
+});
 elementos.stateSummary.addEventListener("click", (evento) => {
   const boton = evento.target.closest("button[data-state]");
   if (!boton) return;
   elementos.stateFilter.value = boton.dataset.state;
+  limiteIncidenciasVisibles = 50;
   dibujar();
 });
 document.querySelector("#clear-filters").addEventListener("click", () => {
+  limiteIncidenciasVisibles = 50;
   elementos.searchInput.value = "";
   elementos.stateFilter.value = "";
   elementos.syncFilter.value = "";
+  actualizarBusquedaEnUrl();
   dibujar();
   elementos.searchInput.focus();
 });
 document.querySelector("#server-settings-button").addEventListener("click", abrirConfiguracionServidor);
+elementos.storagePersistButton.addEventListener("click", protegerAlmacenamiento);
 document.querySelector("#close-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#close-server-dialog").addEventListener("click", () => elementos.serverDialog.close());
@@ -1116,9 +1276,19 @@ window.addEventListener("focus", sincronizarPorAccion);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") sincronizarPorAccion();
 });
+canalActualizaciones?.addEventListener("message", (evento) => {
+  if (evento.data === "actualizar") dibujar(false).catch(() => {});
+});
+window.addEventListener("pagehide", () => canalActualizaciones?.close(), { once: true });
 
 async function iniciar() {
   try {
+    await actualizarProteccionAlmacenamiento();
+    const ordenGuardado = localStorage.getItem("bitacora-orden");
+    if (["recientes", "titulo_asc", "titulo_desc", "estado"].includes(ordenGuardado)) {
+      elementos.sortFilter.value = ordenGuardado;
+    }
+    elementos.searchInput.value = new URLSearchParams(location.search).get("buscar") || "";
     db = await abrirBaseDeDatos();
     await mostrarUltimoContacto();
     let errorInicio = null;

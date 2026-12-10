@@ -2,8 +2,11 @@ import argparse
 import ipaddress
 import json
 import os
+import sqlite3
 import socket
 import sys
+import tempfile
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -27,6 +30,9 @@ ARCHIVOS_WEB = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/icon-192.png": ("icon-192.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
     "/service-worker.js": ("service-worker.js", "text/javascript; charset=utf-8"),
 }
 ORIGENES_TAURI = {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
@@ -117,6 +123,9 @@ class API(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(datos)
             return
+        if ruta == "/salud":
+            self.responder(200, {"aplicacion": "bitacora", "estado": "ok", "version": 1})
+            return
         if ruta == "/eventos":
             parametros = parse_qs(partes.query)
             if parametros.get("solo_cursor") == ["1"]:
@@ -177,7 +186,7 @@ class API(BaseHTTPRequestHandler):
         self.responder(estado, contenido)
 
     def do_OPTIONS(self):
-        if urlsplit(self.path).path not in {"/incidencias", "/cambios", "/eventos"}:
+        if urlsplit(self.path).path not in {"/salud", "/incidencias", "/cambios", "/eventos"}:
             self.responder(404, {"error": "ruta_desconocida"})
             return
         self.send_response(204 if self.headers.get("Origin") in ORIGENES_TAURI else 403)
@@ -216,9 +225,68 @@ def direcciones_lan():
         return []
 
 
+def crear_respaldo(ruta_db, destino, sobrescribir=False):
+    origen = Path(ruta_db)
+    destino = Path(destino)
+    if not origen.is_file():
+        raise ValueError(f"No existe la base de datos del servidor: {origen}")
+    if origen.resolve() == destino.resolve():
+        raise ValueError("El archivo de respaldo debe ser distinto de la base de datos")
+    if destino.exists() and not sobrescribir:
+        raise ValueError(f"El archivo de destino ya existe: {destino}; usa --sobrescribir-respaldo para reemplazarlo")
+
+    return copiar_base_sqlite(origen, destino, sobrescribir)
+
+
+def copiar_base_sqlite(origen, destino, sobrescribir):
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    temporal = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=destino.parent, prefix=f".{destino.name}.", suffix=".tmp", delete=False,
+        ) as archivo:
+            temporal = Path(archivo.name)
+        with closing(sqlite3.connect(origen)) as db_origen, closing(sqlite3.connect(temporal)) as db_destino:
+            db_origen.backup(db_destino)
+            integridad = db_destino.execute("PRAGMA integrity_check").fetchone()[0]
+            if integridad != "ok":
+                raise sqlite3.DatabaseError(f"La copia no pasó la comprobación de integridad: {integridad}")
+        if destino.exists() and not sobrescribir:
+            raise ValueError(f"La base de destino ya existe: {destino}")
+        os.replace(temporal, destino)
+        temporal = None
+        return {"archivo": str(destino), "bytes": destino.stat().st_size, "integridad": "ok"}
+    finally:
+        if temporal is not None and temporal.exists():
+            temporal.unlink()
+
+
+def restaurar_respaldo(origen, destino):
+    origen = Path(origen)
+    destino = Path(destino)
+    if not origen.is_file():
+        raise ValueError(f"No existe el archivo de respaldo: {origen}")
+    if origen.resolve() == destino.resolve():
+        raise ValueError("La ruta restaurada debe ser distinta del archivo de respaldo")
+    if destino.exists():
+        raise ValueError(f"La base de destino ya existe: {destino}; elige una ruta nueva")
+    with closing(sqlite3.connect(origen)) as db:
+        integridad = db.execute("PRAGMA integrity_check").fetchone()[0]
+        tablas = {fila[0] for fila in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    requeridas = {"incidencias", "operaciones", "eventos"}
+    if integridad != "ok" or not requeridas.issubset(tablas):
+        raise ValueError("El archivo no es un respaldo íntegro de Bitácora")
+    copia = copiar_base_sqlite(origen, destino, sobrescribir=False)
+    copia["restaurado_desde"] = str(origen)
+    return copia
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--db", help="Ruta SQLite. Por defecto usa la carpeta de datos de Bitácora.")
+    parser.add_argument("--respaldo", metavar="ARCHIVO", help="Crea una copia SQLite de la base del servidor y termina.")
+    parser.add_argument("--sobrescribir-respaldo", action="store_true", help="Permite reemplazar el archivo indicado en --respaldo.")
+    parser.add_argument("--restaurar-respaldo", metavar="ARCHIVO", help="Restaura una copia en una base nueva indicada con --db.")
     parser.add_argument("--puerto", type=int, default=8000)
     parser.add_argument("--puerto-archivo")
     parser.add_argument(
@@ -227,6 +295,24 @@ def main():
     )
     args = parser.parse_args()
     ruta_db = Path(args.db) if args.db else directorio_datos() / "servidor.sqlite"
+    if args.sobrescribir_respaldo and not args.respaldo:
+        parser.error("--sobrescribir-respaldo requiere --respaldo")
+    if args.respaldo and args.restaurar_respaldo:
+        parser.error("--respaldo y --restaurar-respaldo son excluyentes")
+    if args.restaurar_respaldo and not args.db:
+        parser.error("--restaurar-respaldo requiere indicar una ruta de destino con --db")
+    if args.respaldo:
+        try:
+            print(json.dumps(crear_respaldo(ruta_db, args.respaldo, args.sobrescribir_respaldo), ensure_ascii=False, indent=2))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            parser.error(str(error))
+        return
+    if args.restaurar_respaldo:
+        try:
+            print(json.dumps(restaurar_respaldo(args.restaurar_respaldo, ruta_db), ensure_ascii=False, indent=2))
+        except (OSError, sqlite3.Error, ValueError) as error:
+            parser.error(str(error))
+        return
     ruta_db.parent.mkdir(parents=True, exist_ok=True)
     with crear_servidor(str(ruta_db), args.puerto, host=args.host) as servidor:
         puerto = servidor.server_port

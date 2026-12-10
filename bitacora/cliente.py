@@ -23,6 +23,8 @@ CREATE TABLE IF NOT EXISTS estado_sincronizacion (
     clave TEXT PRIMARY KEY, valor TEXT NOT NULL
 );
 """
+ESTADOS_SINCRONIZACION = ("sincronizada", "pendiente", "conflicto", "eliminando")
+ETIQUETAS_ESTADO = {"abierta": "Abierta", "en_curso": "En curso", "cerrada": "Cerrada"}
 
 
 def editar(ruta, titulo, descripcion="", estado="abierta", incidencia_id=None):
@@ -49,7 +51,27 @@ def editar(ruta, titulo, descripcion="", estado="abierta", incidencia_id=None):
         return incidencia
 
 
-def consultar(ruta, buscar=None, estado=None):
+def clasificar_sincronizacion(incidencia, pendientes):
+    if any(fila["conflicto"] for fila in pendientes):
+        return "conflicto"
+    if (incidencia and incidencia.get("eliminando")) or any(
+        fila["cambio"].get("accion") == "eliminar" for fila in pendientes
+    ):
+        return "eliminando"
+    return "pendiente" if pendientes else "sincronizada"
+
+
+def ordenar_incidencias(incidencias, orden):
+    if orden == "titulo":
+        return sorted(incidencias, key=lambda item: (item["titulo"].casefold(), item["id"]))
+    if orden == "estado":
+        return sorted(incidencias, key=lambda item: (
+            ETIQUETAS_ESTADO[item["estado"]].casefold(), item["titulo"].casefold(), item["id"],
+        ))
+    return incidencias
+
+
+def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
     with transaccion(ruta, ESQUEMA) as db:
         incidencias = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
         pendientes = [
@@ -61,28 +83,35 @@ def consultar(ruta, buscar=None, estado=None):
         ]
 
     criterio = buscar.strip().casefold() if buscar else ""
-    if not criterio and estado is None:
-        return {"incidencias": incidencias, "pendientes": pendientes}
+    if not criterio and estado is None and sincronizacion is None:
+        return {"incidencias": ordenar_incidencias(incidencias, orden), "pendientes": pendientes}
 
     por_id = {incidencia["id"]: incidencia for incidencia in incidencias}
-    cambios_por_id = {}
+    pendientes_por_id = {}
     for fila in pendientes:
-        cambios_por_id.setdefault(fila["cambio"]["id"], []).append(fila["cambio"])
+        pendientes_por_id.setdefault(fila["cambio"]["id"], []).append(fila)
 
-    ids = set(por_id) | set(cambios_por_id)
+    ids = set(por_id) | set(pendientes_por_id)
     seleccionados = set()
     for incidencia_id in ids:
         candidatos = ([por_id[incidencia_id]] if incidencia_id in por_id else [])
-        candidatos.extend(cambios_por_id.get(incidencia_id, []))
+        cambios = pendientes_por_id.get(incidencia_id, [])
+        candidatos.extend(fila["cambio"] for fila in cambios)
+        if sincronizacion and clasificar_sincronizacion(
+            por_id.get(incidencia_id), cambios,
+        ) != sincronizacion:
+            continue
         if any(
-            (not criterio or criterio in f"{item.get('titulo', '')} {item.get('descripcion', '')}".casefold())
+            (not criterio or criterio in f"{incidencia_id} {item.get('titulo', '')} {item.get('descripcion', '')}".casefold())
             and (estado is None or item.get("estado") == estado)
             for item in candidatos
         ):
             seleccionados.add(incidencia_id)
 
     return {
-        "incidencias": [item for item in incidencias if item["id"] in seleccionados],
+        "incidencias": ordenar_incidencias(
+            [item for item in incidencias if item["id"] in seleccionados], orden,
+        ),
         "pendientes": [fila for fila in pendientes if fila["cambio"]["id"] in seleccionados],
     }
 
@@ -140,8 +169,8 @@ def exportar_respaldo(ruta, destino):
             "pendientes": len(respaldo["pendientes"])}
 
 
-def exportar_csv(ruta, destino, buscar=None, estado=None):
-    datos = consultar(ruta, buscar, estado)
+def exportar_csv(ruta, destino, buscar=None, estado=None, sincronizacion=None, orden="id"):
+    datos = consultar(ruta, buscar, estado, sincronizacion, orden)
     por_id = {incidencia["id"]: incidencia for incidencia in datos["incidencias"]}
     cambios_por_id = {}
     for fila in datos["pendientes"]:
@@ -160,14 +189,12 @@ def exportar_csv(ruta, destino, buscar=None, estado=None):
                 "estado": cambio["estado"],
                 "version": cambio["version_base"] + 1,
             }
-        if any(fila["conflicto"] for fila in cambios):
-            estado_sync = "Conflicto"
-        elif any(fila["cambio"].get("accion") == "eliminar" for fila in cambios):
-            estado_sync = "Eliminación pendiente"
-        elif cambios:
-            estado_sync = "Pendiente de sincronizar"
-        else:
-            estado_sync = "Sincronizada"
+        estado_sync = {
+            "conflicto": "Conflicto",
+            "eliminando": "Eliminación pendiente",
+            "pendiente": "Pendiente de sincronizar",
+            "sincronizada": "Sincronizada",
+        }[clasificar_sincronizacion(incidencia, cambios)]
         filas.append((incidencia, estado_sync))
 
     destino = Path(destino)
@@ -322,9 +349,11 @@ def eliminar(ruta, incidencia_id):
         return {"id": incidencia_id, "eliminada": True}
 
 
-def resolver(ruta, incidencia_id, opcion):
-    if opcion not in {"servidor", "local"}:
-        raise ValueError("La resolución debe ser 'servidor' o 'local'")
+def resolver(ruta, incidencia_id, opcion, titulo=None, descripcion=None, estado=None):
+    if opcion not in {"servidor", "local", "combinar"}:
+        raise ValueError("La resolución debe ser 'servidor', 'local' o 'combinar'")
+    if opcion != "combinar" and any(valor is not None for valor in (titulo, descripcion, estado)):
+        raise ValueError("Los campos solo se pueden cambiar con --usar combinar")
     with transaccion(ruta, ESQUEMA) as db:
         filas = db.execute(
             "SELECT * FROM pendientes WHERE incidencia_id = ? ORDER BY orden", (incidencia_id,)
@@ -339,6 +368,17 @@ def resolver(ruta, incidencia_id, opcion):
         ).fetchone()
         cambios = [json.loads(fila["cambio"]) for fila in filas]
         es_eliminacion = any(cambio.get("accion") == "eliminar" for cambio in cambios)
+
+        if opcion == "combinar":
+            if es_eliminacion:
+                raise ValueError("No se pueden combinar campos de una eliminación pendiente")
+            if local_fila is None:
+                raise ValueError("No existe una versión local que se pueda combinar")
+            combinada = dict(local_fila)
+            combinada["titulo"] = titulo if titulo is not None else combinada["titulo"]
+            combinada["descripcion"] = descripcion if descripcion is not None else combinada["descripcion"]
+            combinada["estado"] = estado if estado is not None else combinada["estado"]
+            validar_incidencia(combinada["titulo"], combinada["descripcion"], combinada["estado"])
 
         db.execute("DELETE FROM pendientes WHERE incidencia_id = ?", (incidencia_id,))
         if opcion == "servidor":
@@ -362,7 +402,7 @@ def resolver(ruta, incidencia_id, opcion):
 
         if local_fila is None:
             raise ValueError("No existe una versión local que se pueda conservar")
-        local = dict(local_fila)
+        local = combinada if opcion == "combinar" else dict(local_fila)
         version = remoto["version"] if remoto else 0
         nueva = {campo: local[campo] for campo in ("id", "titulo", "descripcion", "estado")}
         nueva.update(operacion=str(uuid4()), version_base=version)
@@ -370,7 +410,7 @@ def resolver(ruta, incidencia_id, opcion):
         guardar(db, local)
         db.execute("INSERT INTO pendientes (incidencia_id, cambio) VALUES (?, ?)",
                    (incidencia_id, json.dumps(nueva)))
-        return {"id": incidencia_id, "resolucion": "local", "pendiente": "publicar"}
+        return {"id": incidencia_id, "resolucion": opcion, "pendiente": "publicar"}
 
 
 def pedir(url, cambio=None):
@@ -522,16 +562,27 @@ def main():
     borrador.add_argument("id")
     resolutor = comandos.add_parser("resolver")
     resolutor.add_argument("id")
-    resolutor.add_argument("--usar", choices=("servidor", "local"), required=True)
+    resolutor.add_argument("--usar", choices=("servidor", "local", "combinar"), required=True)
+    resolutor.add_argument("--titulo")
+    resolutor.add_argument("--descripcion")
+    resolutor.add_argument("--estado", choices=ESTADOS)
     listado = comandos.add_parser("listar")
-    listado.add_argument("--buscar", help="busca en títulos y descripciones locales")
+    listado.add_argument("--buscar", help="busca en IDs, títulos y descripciones locales")
     listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
+    listado.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
+                         help="filtra por estado de sincronización")
+    listado.add_argument("--orden", choices=("id", "titulo", "estado"), default="id",
+                         help="ordena las incidencias por ID, título o estado")
     exportar = comandos.add_parser("exportar")
     exportar.add_argument("archivo")
     exportar_csv_parser = comandos.add_parser("exportar-csv")
     exportar_csv_parser.add_argument("archivo")
-    exportar_csv_parser.add_argument("--buscar", help="busca en títulos y descripciones locales")
+    exportar_csv_parser.add_argument("--buscar", help="busca en IDs, títulos y descripciones locales")
     exportar_csv_parser.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
+    exportar_csv_parser.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
+                                     help="filtra por estado de sincronización")
+    exportar_csv_parser.add_argument("--orden", choices=("id", "titulo", "estado"), default="id",
+                                     help="ordena las filas por ID, título o estado")
     restaurar = comandos.add_parser("restaurar")
     restaurar.add_argument("archivo")
     restaurar.add_argument("--confirmar", action="store_true", required=True,
@@ -543,15 +594,17 @@ def main():
         if args.comando == "guardar":
             resultado = editar(args.db, args.titulo, args.descripcion, args.estado, args.id)
         elif args.comando == "listar":
-            resultado = consultar(args.db, args.buscar, args.estado)
+            resultado = consultar(args.db, args.buscar, args.estado, args.sincronizacion, args.orden)
         elif args.comando == "eliminar":
             resultado = eliminar(args.db, args.id)
         elif args.comando == "resolver":
-            resultado = resolver(args.db, args.id, args.usar)
+            resultado = resolver(args.db, args.id, args.usar, args.titulo, args.descripcion, args.estado)
         elif args.comando == "exportar":
             resultado = exportar_respaldo(args.db, args.archivo)
         elif args.comando == "exportar-csv":
-            resultado = exportar_csv(args.db, args.archivo, args.buscar, args.estado)
+            resultado = exportar_csv(
+                args.db, args.archivo, args.buscar, args.estado, args.sincronizacion, args.orden,
+            )
         elif args.comando == "restaurar":
             resultado = restaurar_respaldo(args.db, args.archivo)
         else:

@@ -52,3 +52,52 @@ Se puede editar la bitácora desde web y escritorio sin conexión, cerrar y abri
 ## Fuera del primer prototipo
 
 Autenticación de producción, permisos complejos, colaboración en tiempo real tipo documento y despliegue público. La prioridad es comprender y poder observar la sincronización.
+
+## Primera iteración ejecutable
+
+Requiere Python 3.10 o posterior. Usa la biblioteca estándar y dos archivos
+SQLite, uno por cliente y otro para el servidor. El cliente de terminal permite
+probar el flujo antes de incorporar la interfaz web y el empaquetado Tauri.
+
+```bash
+# Terminal 1
+python3 -m bitacora.servidor --db servidor.sqlite
+
+# Terminal 2 (se puede guardar y listar con el servidor apagado)
+python3 -m bitacora.cliente --db ana.sqlite guardar "Impresora desconectada" --descripcion "Revisar el cable"
+python3 -m bitacora.cliente --db ana.sqlite listar
+python3 -m bitacora.cliente --db ana.sqlite sincronizar
+python3 -m bitacora.cliente --db otro.sqlite sincronizar
+python3 -m bitacora.cliente --db otro.sqlite listar
+```
+
+Para editar, repite `guardar` con `--id UUID` y los valores completos de la
+incidencia. Los estados son `abierta`, `en_curso` y `cerrada`.
+
+| Componente | Responsabilidad |
+| --- | --- |
+| `bitacora/modelo.py` | Modelo de incidencia, validación y transacciones SQLite |
+| `bitacora/cliente.py` | Guardado local, cola persistente y sincronización manual |
+| `bitacora/servidor.py` | API HTTP en localhost y persistencia de incidencias y operaciones |
+| `tests/test_sincronizacion.py` | Pruebas con HTTP real, procesos del cliente y bases temporales |
+
+### Contrato y sincronización
+
+- `GET /incidencias` devuelve una instantánea con `id`, `titulo`, `descripcion`, `estado` y `version`.
+- `POST /cambios` recibe `operacion` (UUID estable del envío), `id` (UUID de la incidencia), `titulo`, `descripcion`, `estado` y `version_base` (0 al crear). Devuelve la incidencia confirmada con HTTP 200. Un reenvío idéntico devuelve la confirmación guardada, incluso tras reiniciar el servidor. Una versión base obsoleta devuelve HTTP 409 con la incidencia actual.
+- El cliente guarda la incidencia y su operación en una sola transacción. Envía por orden y retira cada operación tras recibir la confirmación. Si se corta la conexión, la siguiente ejecución de `sincronizar` vuelve a usar el mismo UUID.
+- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. Las demás pueden sincronizarse. En esta iteración la resolución queda pendiente y la descarga usa la instantánea completa.
+
+### Prueba reproducible
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+La primera prueba guarda con el servidor inaccesible, relanza el proceso cliente
+y comprueba que la incidencia y su operación siguen en SQLite. Tras reconectar,
+el servidor aplica el cambio y corta la conexión antes de confirmar. La prueba
+reinicia el servidor con el mismo archivo SQLite y reenvía desde el cliente.
+El resultado esperado es una sola incidencia en versión 1 y una cola vacía.
+La segunda prueba verifica el orden de las ediciones y que un conflicto entre
+dos clientes conserva ambas versiones mientras una incidencia independiente se sincroniza.

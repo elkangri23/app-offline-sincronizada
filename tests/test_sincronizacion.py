@@ -1,4 +1,5 @@
 import json
+import sqlite3
 import socket
 import subprocess
 import sys
@@ -124,3 +125,40 @@ class SincronizacionTest(unittest.TestCase):
         with servir(self.servidor) as url:
             self.assertEqual(sincronizar(restaurado, url), "sincronizado")
             self.assertEqual(pedir(url + "/incidencias"), [incidencia | {"version": 1}])
+
+    def test_paginacion_incremental_de_eventos(self):
+        with servir(self.servidor) as url:
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+            for numero in range(3):
+                editar(self.cliente, f"Evento {numero}")
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+
+            primera = pedir(url + "/eventos?desde=0&limite=2")
+            segunda = pedir(url + f"/eventos?desde={primera['siguiente']}&limite=2")
+            self.assertEqual(len(primera["eventos"]), 2)
+            self.assertFalse(primera["completo"])
+            self.assertEqual(len(segunda["eventos"]), 1)
+            self.assertTrue(segunda["completo"])
+            self.assertEqual(segunda["cursor"], 3)
+
+    def test_cursor_expirado_recupera_cliente_con_una_instantanea(self):
+        otro = self.ruta / "otro.sqlite"
+        with servir(self.servidor) as url:
+            self.assertEqual(sincronizar(otro, url), "sincronizado")
+            incidencia = editar(self.cliente, "Recuperada desde instantánea")
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+
+            with sqlite3.connect(self.servidor) as db:
+                db.executemany(
+                    "INSERT INTO eventos (cursor, incidencia_id, incidencia) VALUES (?, ?, NULL)",
+                    ((cursor, f"evento-antiguo-{cursor}") for cursor in range(2, 10003)),
+                )
+                db.execute("DELETE FROM eventos WHERE cursor <= 2")
+
+            self.assertEqual(sincronizar(otro, url), "sincronizado")
+            self.assertEqual(consultar(otro)["incidencias"], [incidencia])
+            with sqlite3.connect(otro) as db:
+                cursor = db.execute(
+                    "SELECT valor FROM estado_sincronizacion WHERE clave = 'cursor'"
+                ).fetchone()[0]
+            self.assertEqual(cursor, "10002")

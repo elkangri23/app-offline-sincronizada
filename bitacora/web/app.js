@@ -1,5 +1,7 @@
 const DB_NAME = "bitacora-local";
-const DB_VERSION = 1;
+const DB_VERSION = 2;
+const CURSOR_KEY = "cursor-servidor";
+const LAST_SYNC_KEY = "ultimo-contacto";
 let API_BASE = (
   localStorage.getItem("bitacora-servidor")
   ?? (window.__TAURI__ || location.hostname === "tauri.localhost" || location.protocol === "tauri:"
@@ -14,11 +16,22 @@ const elementos = {
   syncTitle: document.querySelector("#sync-title"),
   syncDetail: document.querySelector("#sync-detail"),
   syncButton: document.querySelector("#sync-button"),
+  importButton: document.querySelector("#import-button"),
+  importFile: document.querySelector("#import-file"),
+  exportButton: document.querySelector("#export-button"),
+  exportStatus: document.querySelector("#export-status"),
   issueList: document.querySelector("#issue-list"),
   issueCount: document.querySelector("#issue-count"),
+  listTools: document.querySelector("#list-tools"),
+  searchInput: document.querySelector("#search-input"),
+  stateFilter: document.querySelector("#state-filter"),
+  csvExportButton: document.querySelector("#csv-export-button"),
+  lastSync: document.querySelector("#last-sync"),
   pendingCount: document.querySelector("#pending-count"),
   emptyState: document.querySelector("#empty-state"),
+  filterEmptyState: document.querySelector("#filter-empty-state"),
   dialog: document.querySelector("#issue-dialog"),
+  mergeHelp: document.querySelector("#merge-help"),
   form: document.querySelector("#issue-form"),
   dialogTitle: document.querySelector("#dialog-title"),
   titleInput: document.querySelector("#title-input"),
@@ -38,17 +51,50 @@ const elementos = {
 
 let db;
 let syncInProgress = false;
-let retryDelay = 1000;
-let retryTimer = null;
 let editingId = null;
+let fusionActiva = null;
+let reintentosFallidos = 0;
+let temporizadorReintento = null;
+
+function limpiarReintento(reiniciar = false) {
+  if (temporizadorReintento !== null) window.clearTimeout(temporizadorReintento);
+  temporizadorReintento = null;
+  if (reiniciar) reintentosFallidos = 0;
+}
+
+function programarReintento() {
+  if (!navigator.onLine || temporizadorReintento !== null) return;
+  const demora = Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6)));
+  reintentosFallidos += 1;
+  temporizadorReintento = window.setTimeout(() => {
+    temporizadorReintento = null;
+    sincronizar();
+  }, demora);
+}
+
+function crearErrorHttp(respuesta, mensaje) {
+  const error = new Error(mensaje);
+  error.status = respuesta.status;
+  return error;
+}
+
+function sincronizarPorAccion() {
+  limpiarReintento(true);
+  sincronizar();
+}
 
 function abrirBaseDeDatos() {
   return new Promise((resolve, reject) => {
     const solicitud = indexedDB.open(DB_NAME, DB_VERSION);
     solicitud.onupgradeneeded = () => {
       const base = solicitud.result;
-      base.createObjectStore("incidencias", { keyPath: "id" });
-      base.createObjectStore("pendientes", { keyPath: "orden", autoIncrement: true });
+      if (!base.objectStoreNames.contains("incidencias")) {
+        base.createObjectStore("incidencias", { keyPath: "id" });
+      }
+      if (!base.objectStoreNames.contains("pendientes")) {
+        base.createObjectStore("pendientes", { keyPath: "orden", autoIncrement: true });
+      }
+      if (!base.objectStoreNames.contains("meta")) base.createObjectStore("meta");
     };
     solicitud.onsuccess = () => resolve(solicitud.result);
     solicitud.onerror = () => reject(solicitud.error);
@@ -78,6 +124,150 @@ async function leerTodo(nombre) {
   return filas;
 }
 
+async function leerEstadoLocal() {
+  const tx = db.transaction(["incidencias", "pendientes"], "readonly");
+  const terminado = transaccionTerminada(tx);
+  const incidencias = solicitud(tx.objectStore("incidencias").getAll());
+  const pendientes = solicitud(tx.objectStore("pendientes").getAll());
+  const [filasIncidencias, filasPendientes] = await Promise.all([incidencias, pendientes]);
+  await terminado;
+  return { incidencias: filasIncidencias, pendientes: filasPendientes };
+}
+
+async function exportarRespaldo() {
+  elementos.exportButton.disabled = true;
+  try {
+    const { incidencias, pendientes } = await leerEstadoLocal();
+    const respaldo = {
+      formato: "bitacora-respaldo",
+      version: 1,
+      generado: new Date().toISOString(),
+      incidencias,
+      pendientes,
+    };
+    const archivo = new Blob([JSON.stringify(respaldo, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(archivo);
+    const enlace = document.createElement("a");
+    enlace.href = url;
+    enlace.download = `bitacora-respaldo-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.append(enlace);
+    enlace.click();
+    enlace.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    elementos.exportStatus.textContent = `Copia descargada: ${incidencias.length} incidencias y ${pendientes.length} operaciones pendientes.`;
+    elementos.exportStatus.hidden = false;
+  } catch (error) {
+    elementos.exportStatus.textContent = error.message || "No se pudo crear la copia de seguridad.";
+    elementos.exportStatus.hidden = false;
+  } finally {
+    elementos.exportButton.disabled = false;
+  }
+}
+
+function validarIncidenciaRespaldo(incidencia, contexto) {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  if (!incidencia || typeof incidencia !== "object" || Array.isArray(incidencia)
+    || !uuid.test(incidencia.id || "")
+    || typeof incidencia.titulo !== "string" || !incidencia.titulo.trim() || incidencia.titulo.length > 160
+    || typeof incidencia.descripcion !== "string" || incidencia.descripcion.length > 4000
+    || !Object.hasOwn(ESTADOS, incidencia.estado)
+    || !Number.isSafeInteger(incidencia.version) || incidencia.version < 0
+    || (incidencia.actualizada !== undefined && !Number.isFinite(incidencia.actualizada))
+    || (incidencia.eliminando !== undefined && typeof incidencia.eliminando !== "boolean")) {
+    throw new Error(`${contexto}: formato de incidencia inválido.`);
+  }
+  return incidencia;
+}
+
+function validarRespaldo(datos) {
+  if (!datos || datos.formato !== "bitacora-respaldo" || datos.version !== 1
+    || !Array.isArray(datos.incidencias) || !Array.isArray(datos.pendientes)) {
+    throw new Error("El archivo no es un respaldo de Bitácora compatible.");
+  }
+  const ids = new Set();
+  for (const incidencia of datos.incidencias) {
+    validarIncidenciaRespaldo(incidencia, "Incidencias");
+    if (ids.has(incidencia.id)) throw new Error("El respaldo contiene incidencias duplicadas.");
+    ids.add(incidencia.id);
+  }
+
+  const pendientes = [];
+  const ordenes = new Set();
+  const operaciones = new Set();
+  for (const fila of datos.pendientes) {
+    if (!fila || !Number.isSafeInteger(fila.orden) || fila.orden < 1
+      || ordenes.has(fila.orden) || !fila.cambio || typeof fila.cambio !== "object") {
+      throw new Error("El respaldo contiene una cola de cambios inválida.");
+    }
+    ordenes.add(fila.orden);
+    const cambio = fila.cambio;
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+    if (!uuid.test(cambio.id || "") || !uuid.test(cambio.operacion || "")
+      || typeof cambio.titulo !== "string" || !cambio.titulo.trim() || cambio.titulo.length > 160
+      || typeof cambio.descripcion !== "string" || cambio.descripcion.length > 4000
+      || !Object.hasOwn(ESTADOS, cambio.estado)
+      || !Number.isSafeInteger(cambio.version_base) || cambio.version_base < 0
+      || (cambio.accion !== undefined && !["guardar", "eliminar"].includes(cambio.accion))
+      || !ids.has(cambio.id)) {
+      throw new Error("El respaldo contiene una operación inválida o sin incidencia local.");
+    }
+    if (operaciones.has(cambio.operacion)) throw new Error("El respaldo contiene operaciones duplicadas.");
+    operaciones.add(cambio.operacion);
+    const conflicto = fila.conflicto ?? null;
+    if (conflicto !== null) {
+      if (!conflicto || typeof conflicto.error !== "string"
+        || (conflicto.actual !== null && conflicto.actual !== undefined
+          && (typeof conflicto.actual !== "object" || Array.isArray(conflicto.actual)))) {
+        throw new Error("El respaldo contiene un conflicto inválido.");
+      }
+      if (conflicto.actual) validarIncidenciaRespaldo(conflicto.actual, "Conflictos");
+    }
+    pendientes.push({ orden: fila.orden, cambio, conflicto });
+  }
+  pendientes.sort((a, b) => a.orden - b.orden);
+  return { incidencias: datos.incidencias, pendientes };
+}
+
+async function importarRespaldo(archivo) {
+  if (!archivo) return;
+  elementos.importButton.disabled = true;
+  try {
+    const datos = validarRespaldo(JSON.parse(await archivo.text()));
+    if (syncInProgress) throw new Error("Espera a que termine la sincronización antes de restaurar.");
+    const aceptar = window.confirm(
+      `Se reemplazarán los datos locales por ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones pendientes. La cola se sincronizará con el servidor seleccionado. ¿Continuar?`,
+    );
+    if (!aceptar) return;
+    if (syncInProgress) throw new Error("La sincronización comenzó; inténtalo de nuevo cuando termine.");
+
+    const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
+    const terminado = transaccionTerminada(tx);
+    const incidencias = tx.objectStore("incidencias");
+    const pendientes = tx.objectStore("pendientes");
+    tx.objectStore("meta").clear();
+    incidencias.clear();
+    pendientes.clear();
+    for (const incidencia of datos.incidencias) incidencias.put(incidencia);
+    for (const fila of datos.pendientes) {
+      pendientes.add({ cambio: fila.cambio, conflicto: fila.conflicto });
+    }
+    await terminado;
+    await mostrarUltimoContacto();
+    elementos.exportStatus.textContent = `Copia restaurada: ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones.`;
+    elementos.exportStatus.hidden = false;
+    await dibujar();
+    sincronizar();
+  } catch (error) {
+    elementos.exportStatus.textContent = error.message || "No se pudo restaurar la copia.";
+    elementos.exportStatus.hidden = false;
+  } finally {
+    elementos.importButton.disabled = false;
+    elementos.importFile.value = "";
+  }
+}
+
 function crear(tag, clase, texto) {
   const nodo = document.createElement(tag);
   if (clase) nodo.className = clase;
@@ -89,15 +279,86 @@ function obtenerConflicto(pendientes, id) {
   return pendientes.find((fila) => fila.cambio.id === id && fila.conflicto)?.conflicto || null;
 }
 
+function filtrarIncidencias(incidencias) {
+  const consulta = elementos.searchInput.value.trim().toLocaleLowerCase("es");
+  const estadoSeleccionado = elementos.stateFilter.value;
+  return incidencias.filter((incidencia) => {
+    const texto = `${incidencia.titulo}\n${incidencia.descripcion || ""}`.toLocaleLowerCase("es");
+    return (!consulta || texto.includes(consulta))
+      && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado);
+  });
+}
+
+function campoCsv(valor) {
+  const texto = String(valor ?? "");
+  const seguro = /^\s*[=+\-@]/.test(texto) ? `'${texto}` : texto;
+  return `"${seguro.replaceAll('"', '""')}"`;
+}
+
+async function exportarCsv() {
+  elementos.csvExportButton.disabled = true;
+  try {
+    const { incidencias, pendientes } = await leerEstadoLocal();
+    incidencias.sort((a, b) => b.actualizada - a.actualizada || a.titulo.localeCompare(b.titulo, "es"));
+    const visibles = filtrarIncidencias(incidencias);
+    const filas = visibles.map((incidencia) => {
+      const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
+      const sincronizacion = cambios.some((fila) => fila.conflicto)
+        ? "Conflicto"
+        : incidencia.eliminando
+          ? "Eliminación pendiente"
+          : cambios.length
+            ? "Pendiente de sincronizar"
+            : "Sincronizada";
+      return [
+        incidencia.id,
+        incidencia.titulo,
+        incidencia.descripcion,
+        ESTADOS[incidencia.estado] || incidencia.estado,
+        incidencia.version,
+        sincronizacion,
+      ];
+    });
+    const contenido = [
+      ["ID", "Título", "Descripción", "Estado", "Versión", "Sincronización"],
+      ...filas,
+    ].map((fila) => fila.map(campoCsv).join(",")).join("\r\n");
+    const archivo = new Blob(["\uFEFF", contenido], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(archivo);
+    const enlace = document.createElement("a");
+    enlace.href = url;
+    enlace.download = `bitacora-incidencias-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.append(enlace);
+    enlace.click();
+    enlace.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    elementos.exportStatus.textContent = `CSV descargado: ${visibles.length} incidencias visibles.`;
+    elementos.exportStatus.hidden = false;
+  } catch (error) {
+    elementos.exportStatus.textContent = error.message || "No se pudo exportar el CSV.";
+    elementos.exportStatus.hidden = false;
+  } finally {
+    elementos.csvExportButton.disabled = false;
+  }
+}
+
 async function dibujar() {
   const [incidencias, pendientes] = await Promise.all([
     leerTodo("incidencias"),
     leerTodo("pendientes"),
   ]);
   incidencias.sort((a, b) => b.actualizada - a.actualizada || a.titulo.localeCompare(b.titulo, "es"));
+  const consulta = elementos.searchInput.value.trim();
+  const estadoSeleccionado = elementos.stateFilter.value;
+  const visibles = filtrarIncidencias(incidencias);
   elementos.issueList.replaceChildren();
+  elementos.listTools.hidden = incidencias.length === 0;
   elementos.emptyState.hidden = incidencias.length !== 0;
-  elementos.issueCount.textContent = `${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`;
+  elementos.filterEmptyState.hidden = incidencias.length === 0 || visibles.length !== 0;
+  elementos.issueCount.textContent = consulta || estadoSeleccionado
+    ? `${visibles.length} de ${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`
+    : `${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`;
+  elementos.csvExportButton.disabled = visibles.length === 0;
 
   const conflictos = pendientes.filter((fila) => fila.conflicto).length;
   elementos.pendingCount.textContent = conflictos
@@ -106,7 +367,7 @@ async function dibujar() {
       ? `${pendientes.length} ${pendientes.length === 1 ? "cambio pendiente" : "cambios pendientes"}`
       : "Todo al día";
 
-  for (const incidencia of incidencias) {
+  for (const incidencia of visibles) {
     elementos.issueList.append(crearTarjeta(incidencia, pendientes));
   }
 }
@@ -115,18 +376,27 @@ function crearTarjeta(incidencia, pendientes) {
   const tarjeta = crear("article", "issue-card");
   const filaSuperior = crear("div", "issue-top");
   const estado = crear("span", `state ${incidencia.estado}`, ESTADOS[incidencia.estado] || incidencia.estado);
-  const editar = crear("button", "text-button", "Editar");
-  editar.type = "button";
-  editar.addEventListener("click", () => abrirFormulario(incidencia));
-  filaSuperior.append(estado, editar);
+  const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
+  const conflicto = obtenerConflicto(pendientes, incidencia.id);
+  const eliminando = incidencia.eliminando || cambios.some((fila) => fila.cambio.accion === "eliminar");
+  tarjeta.classList.toggle("deleting", Boolean(eliminando));
+  const acciones = crear("div", "issue-actions");
+  if (!eliminando && !conflicto) {
+    const editar = crear("button", "text-button", "Editar");
+    editar.type = "button";
+    editar.addEventListener("click", () => abrirFormulario(incidencia));
+    const eliminar = crear("button", "text-button destructive", "Eliminar");
+    eliminar.type = "button";
+    eliminar.addEventListener("click", () => eliminarIncidencia(incidencia));
+    acciones.append(editar, eliminar);
+  }
+  filaSuperior.append(estado, acciones);
 
   const titulo = crear("h3", "", incidencia.titulo);
   const descripcion = crear("p", "issue-description", incidencia.descripcion || "Sin descripción.");
   const pie = crear("div", "issue-bottom");
-  const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
-  const conflicto = obtenerConflicto(pendientes, incidencia.id);
   const marca = crear("span", `sync-state ${conflicto ? "conflict" : cambios.length ? "pending" : ""}`,
-    conflicto ? "● Conflicto" : cambios.length ? "◷ Pendiente de sincronizar" : "✓ Sincronizada");
+    conflicto ? "● Conflicto" : eliminando ? "◷ Eliminación pendiente" : cambios.length ? "◷ Pendiente de sincronizar" : "✓ Sincronizada");
   pie.append(marca, crear("span", "sync-state", `v${incidencia.version || 0}`));
   tarjeta.append(filaSuperior, titulo, descripcion, pie);
 
@@ -136,27 +406,83 @@ function crearTarjeta(incidencia, pendientes) {
 
 function crearPanelConflicto(incidencia, conflicto) {
   const panel = crear("div", "conflict-box");
-  panel.append(crear("strong", "", "Esta incidencia también cambió en otro dispositivo"));
+  const esEliminacion = incidencia.eliminando;
+  panel.append(crear("strong", "", esEliminacion
+    ? "La incidencia cambió en otro dispositivo mientras se eliminaba"
+    : "Esta incidencia también cambió en otro dispositivo"));
   const actual = conflicto.actual;
-  panel.append(crear("p", "", actual
-    ? `La versión del servidor (v${actual.version}) tiene el título «${actual.titulo}». Elige qué versión conservar.`
-    : "El servidor ya no tiene esta incidencia. Puedes volver a publicar tu versión."));
-  const acciones = crear("div", "conflict-actions");
   if (actual) {
-    const usarServidor = crear("button", "text-button", "Usar versión del servidor");
-    usarServidor.type = "button";
-    usarServidor.addEventListener("click", () => resolverConflicto(incidencia.id, "servidor", conflicto));
-    acciones.append(usarServidor);
+    panel.append(crear("p", "", "Compara la versión actual del servidor con la que aparece en esta tarjeta."));
+    const remota = crear("div", "conflict-remote");
+    const cabecera = crear("div", "conflict-remote-top");
+    cabecera.append(
+      crear("strong", "conflict-remote-label", `Servidor · v${actual.version}`),
+      crear("span", `state ${actual.estado}`, ESTADOS[actual.estado] || actual.estado),
+    );
+    remota.append(cabecera);
+    remota.append(crear("h4", "", actual.titulo));
+    remota.append(crear("p", "", actual.descripcion || "Sin descripción."));
+    panel.append(remota);
+  } else {
+    panel.append(crear("p", "", esEliminacion
+      ? "El servidor ya no tiene esta incidencia. Puedes aceptar la eliminación."
+      : "El servidor ya no tiene esta incidencia. Puedes volver a publicar tu versión."));
   }
-  const conservarLocal = crear("button", "text-button keep", "Conservar mi versión");
-  conservarLocal.type = "button";
-  conservarLocal.addEventListener("click", () => resolverConflicto(incidencia.id, "local", conflicto));
-  acciones.append(conservarLocal);
+  const acciones = crear("div", "conflict-actions");
+  const usarServidor = crear("button", "text-button", esEliminacion && !actual
+    ? "Aceptar eliminación" : "Usar versión del servidor");
+  usarServidor.type = "button";
+  usarServidor.addEventListener("click", () => resolverConflicto(incidencia.id, "servidor", conflicto));
+  acciones.append(usarServidor);
+  if (actual || !esEliminacion) {
+    const conservarLocal = crear("button", "text-button keep", esEliminacion
+      ? "Mantener eliminación" : "Conservar mi versión");
+    conservarLocal.type = "button";
+    conservarLocal.addEventListener("click", () => resolverConflicto(incidencia.id, "local", conflicto));
+    acciones.append(conservarLocal);
+  }
+  if (!esEliminacion) {
+    const combinar = crear("button", "text-button keep", "Combinar versiones");
+    combinar.type = "button";
+    combinar.addEventListener("click", () => abrirFusion(incidencia, conflicto));
+    acciones.append(combinar);
+  }
   panel.append(acciones);
   return panel;
 }
 
+async function eliminarIncidencia(incidencia) {
+  if (!window.confirm(`¿Eliminar «${incidencia.titulo}»? La eliminación se sincronizará cuando haya conexión.`)) return;
+  try {
+    const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
+    const terminado = transaccionTerminada(tx);
+    const incidencias = tx.objectStore("incidencias");
+    const pendientes = tx.objectStore("pendientes");
+    const [actual, cola] = await Promise.all([
+      solicitud(incidencias.get(incidencia.id)), solicitud(pendientes.getAll()),
+    ]);
+    if (!actual) throw new Error("No encontramos esta incidencia en el dispositivo.");
+    if (cola.some((fila) => fila.cambio.id === incidencia.id && fila.conflicto)) {
+      throw new Error("Resuelve el conflicto antes de eliminar esta incidencia.");
+    }
+    const cambio = {
+      operacion: crypto.randomUUID(), id: actual.id, titulo: actual.titulo,
+      descripcion: actual.descripcion, estado: actual.estado,
+      version_base: actual.version || 0, accion: "eliminar",
+    };
+    incidencias.put({ ...actual, eliminando: true, version: cambio.version_base + 1, actualizada: Date.now() });
+    pendientes.add({ cambio, conflicto: null });
+    await terminado;
+    await dibujar();
+    sincronizar();
+  } catch (error) {
+    actualizarEstado("offline", error.message || "No se pudo preparar la eliminación.");
+  }
+}
+
 async function abrirFormulario(incidencia = null) {
+  fusionActiva = null;
+  elementos.mergeHelp.hidden = true;
   editingId = incidencia?.id || null;
   elementos.dialogTitle.textContent = incidencia ? "Editar incidencia" : "Nueva incidencia";
   elementos.saveButton.textContent = incidencia ? "Guardar cambios" : "Guardar incidencia";
@@ -165,6 +491,36 @@ async function abrirFormulario(incidencia = null) {
   elementos.stateInput.value = incidencia?.estado || "abierta";
   elementos.formError.hidden = true;
   elementos.dialog.showModal();
+  elementos.titleInput.focus();
+}
+
+async function abrirFusion(incidencia, conflicto) {
+  await abrirFormulario(incidencia);
+  fusionActiva = conflicto;
+  elementos.dialogTitle.textContent = "Combinar versiones";
+  elementos.saveButton.textContent = "Guardar combinación";
+  const actual = conflicto.actual;
+  elementos.mergeHelp.replaceChildren();
+  const ayuda = crear("p", "", actual
+    ? `El formulario empieza con tus campos locales. Puedes sustituir campos concretos por la versión del servidor (v${actual.version}).`
+    : "El servidor ya no conserva esta incidencia. Al guardar, se volverá a publicar con los campos que elijas.");
+  elementos.mergeHelp.append(ayuda);
+  if (actual) {
+    const acciones = crear("div", "merge-field-actions");
+    const opciones = [
+      ["Usar título del servidor", () => { elementos.titleInput.value = actual.titulo; }],
+      ["Usar descripción del servidor", () => { elementos.descriptionInput.value = actual.descripcion || ""; }],
+      ["Usar estado del servidor", () => { elementos.stateInput.value = actual.estado; }],
+    ];
+    for (const [etiqueta, aplicar] of opciones) {
+      const boton = crear("button", "text-button", etiqueta);
+      boton.type = "button";
+      boton.addEventListener("click", aplicar);
+      acciones.append(boton);
+    }
+    elementos.mergeHelp.append(acciones);
+  }
+  elementos.mergeHelp.hidden = false;
   elementos.titleInput.focus();
 }
 
@@ -283,6 +639,10 @@ async function guardarFormulario(evento) {
 
   elementos.saveButton.disabled = true;
   try {
+    if (fusionActiva) {
+      await guardarFusion(titulo);
+      return;
+    }
     const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
     const terminado = transaccionTerminada(tx);
     const incidencias = tx.objectStore("incidencias");
@@ -322,6 +682,45 @@ async function guardarFormulario(evento) {
   }
 }
 
+async function guardarFusion(titulo) {
+  const conflicto = fusionActiva;
+  const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
+  const terminado = transaccionTerminada(tx);
+  const incidencias = tx.objectStore("incidencias");
+  const pendientes = tx.objectStore("pendientes");
+  const [local, cola] = await Promise.all([
+    solicitud(incidencias.get(editingId)), solicitud(pendientes.getAll()),
+  ]);
+  if (!local) throw new Error("No encontramos la versión local que quieres combinar.");
+  const relacionadas = cola.filter((fila) => fila.cambio.id === editingId);
+  for (const fila of relacionadas) pendientes.delete(fila.orden);
+
+  const cambio = {
+    operacion: crypto.randomUUID(),
+    id: editingId,
+    titulo,
+    descripcion: elementos.descriptionInput.value.trim(),
+    estado: elementos.stateInput.value,
+    version_base: conflicto.actual?.version || 0,
+  };
+  incidencias.put({
+    ...local,
+    titulo: cambio.titulo,
+    descripcion: cambio.descripcion,
+    estado: cambio.estado,
+    version: cambio.version_base + 1,
+    actualizada: Date.now(),
+    eliminando: false,
+  });
+  pendientes.add({ cambio, conflicto: null });
+  await terminado;
+  fusionActiva = null;
+  elementos.mergeHelp.hidden = true;
+  elementos.dialog.close();
+  await dibujar();
+  sincronizar();
+}
+
 async function resolverConflicto(id, opcion, conflicto) {
   const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
   const terminado = transaccionTerminada(tx);
@@ -337,11 +736,20 @@ async function resolverConflicto(id, opcion, conflicto) {
   } else {
     const remoto = conflicto.actual;
     const version = remoto?.version || 0;
+    const esEliminacion = local?.eliminando || relacionadas.some((fila) => fila.cambio.accion === "eliminar");
+    if (esEliminacion && !remoto) {
+      incidencias.delete(id);
+      await terminado;
+      await dibujar();
+      sincronizar();
+      return;
+    }
     const cambio = {
       operacion: crypto.randomUUID(), id, titulo: local.titulo,
       descripcion: local.descripcion, estado: local.estado, version_base: version,
     };
-    incidencias.put({ ...local, version: version + 1, actualizada: Date.now() });
+    if (esEliminacion) cambio.accion = "eliminar";
+    incidencias.put({ ...local, eliminando: esEliminacion, version: version + 1, actualizada: Date.now() });
     pendientes.add({ cambio, conflicto: null });
   }
 
@@ -363,6 +771,11 @@ async function guardarConfirmacion(confirmada, operacion) {
   const pendientes = tx.objectStore("pendientes");
   const actual = await solicitud(incidencias.get(confirmada.id));
   pendientes.delete(operacion);
+  if (confirmada.eliminada) {
+    incidencias.delete(confirmada.id);
+    await terminado;
+    return;
+  }
   const colaRestante = (await solicitud(pendientes.getAll()))
     .filter((fila) => fila.cambio.id === confirmada.id && fila.cambio.operacion !== operacion);
   if (colaRestante.length && actual) {
@@ -390,8 +803,107 @@ async function guardarInstantanea(remotas) {
   await terminado;
 }
 
+async function leerCursor() {
+  const tx = db.transaction("meta", "readonly");
+  const terminado = transaccionTerminada(tx);
+  const cursor = await solicitud(tx.objectStore("meta").get(CURSOR_KEY));
+  await terminado;
+  return Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : null;
+}
+
+async function guardarCursor(cursor) {
+  const tx = db.transaction("meta", "readwrite");
+  const terminado = transaccionTerminada(tx);
+  tx.objectStore("meta").put(cursor, CURSOR_KEY);
+  await terminado;
+}
+
+async function mostrarUltimoContacto(marca = null) {
+  if (marca === null) {
+    const tx = db.transaction("meta", "readonly");
+    const terminado = transaccionTerminada(tx);
+    marca = await solicitud(tx.objectStore("meta").get(LAST_SYNC_KEY));
+    await terminado;
+  }
+  elementos.lastSync.textContent = Number.isFinite(marca)
+    ? `Último contacto correcto: ${new Intl.DateTimeFormat("es-ES", {
+      dateStyle: "short", timeStyle: "short",
+    }).format(new Date(marca))}`
+    : "Último contacto correcto: aún no realizado";
+}
+
+async function guardarUltimoContacto() {
+  const marca = Date.now();
+  const tx = db.transaction("meta", "readwrite");
+  const terminado = transaccionTerminada(tx);
+  tx.objectStore("meta").put(marca, LAST_SYNC_KEY);
+  await terminado;
+  await mostrarUltimoContacto(marca);
+}
+
+async function tomarInstantaneaBase() {
+  const { respuesta: respuestaCursor, cuerpo: estado } = await pedirJson(`${API_BASE}/eventos?solo_cursor=1`);
+  if (respuestaCursor.status === 404) return null;
+  if (!respuestaCursor.ok || !Number.isSafeInteger(estado.cursor)) {
+    throw crearErrorHttp(respuestaCursor, estado.error || "No se pudo leer el cursor de sincronización.");
+  }
+  const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+  if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
+  await guardarInstantanea(cuerpo);
+  await guardarCursor(estado.cursor);
+  return estado.cursor;
+}
+
+async function guardarEventos(eventos, cursor) {
+  const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
+  const terminado = transaccionTerminada(tx);
+  const incidencias = tx.objectStore("incidencias");
+  const pendientes = tx.objectStore("pendientes");
+  const meta = tx.objectStore("meta");
+  const cola = await solicitud(pendientes.getAll());
+  const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
+  for (const evento of eventos) {
+    if (idsConCambios.has(evento.id)) continue;
+    if (evento.incidencia) {
+      incidencias.put({ ...evento.incidencia, actualizada: Date.now() });
+    } else {
+      incidencias.delete(evento.id);
+    }
+  }
+  meta.put(cursor, CURSOR_KEY);
+  await terminado;
+}
+
+async function sincronizarEventos(cursor) {
+  let desde = cursor;
+  let reiniciado = false;
+  while (true) {
+    const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/eventos?desde=${desde}&limite=500`);
+    if (respuesta.status === 404) return null;
+    if (respuesta.status === 409 && cuerpo.error === "cursor_fuera_de_rango" && !reiniciado) {
+      const base = await tomarInstantaneaBase();
+      if (base === null) return null;
+      desde = base;
+      reiniciado = true;
+      continue;
+    }
+    if (!respuesta.ok || !Array.isArray(cuerpo.eventos)
+      || !Number.isSafeInteger(cuerpo.siguiente) || !Number.isSafeInteger(cuerpo.cursor)
+      || typeof cuerpo.completo !== "boolean") {
+      throw crearErrorHttp(respuesta, cuerpo.error || "No se pudo descargar los cambios del servidor.");
+    }
+    if (cuerpo.siguiente < desde || cuerpo.siguiente > cuerpo.cursor
+      || (cuerpo.siguiente === desde && !cuerpo.completo)) {
+      throw new Error("El servidor devolvió un cursor de sincronización inválido.");
+    }
+    await guardarEventos(cuerpo.eventos, cuerpo.siguiente);
+    desde = cuerpo.siguiente;
+    if (cuerpo.completo) return desde;
+  }
+}
+
 function actualizarEstado(estado, detalle = "") {
-  elementos.connection.classList.remove("online", "offline");
+  elementos.connection.classList.remove("online", "offline", "error");
   if (estado === "online") {
     elementos.connection.classList.add("online");
     elementos.connectionLabel.textContent = "Servidor conectado";
@@ -406,6 +918,11 @@ function actualizarEstado(estado, detalle = "") {
     elementos.connectionLabel.textContent = "Requiere atención";
     elementos.syncTitle.textContent = "Hay cambios que necesitan una decisión";
     elementos.syncDetail.textContent = detalle || "Elige qué versión conservar en cada incidencia en conflicto.";
+  } else if (estado === "error") {
+    elementos.connection.classList.add("error");
+    elementos.connectionLabel.textContent = "Error de sincronización";
+    elementos.syncTitle.textContent = "El servidor rechazó un cambio";
+    elementos.syncDetail.textContent = detalle || "Revisa la operación pendiente antes de volver a intentarlo.";
   } else {
     elementos.connection.classList.add("offline");
     elementos.connectionLabel.textContent = navigator.onLine ? "Servidor no disponible" : "Sin conexión";
@@ -416,13 +933,21 @@ function actualizarEstado(estado, detalle = "") {
 
 async function ejecutarSincronizacion() {
   if (syncInProgress) return;
+  limpiarReintento();
   syncInProgress = true;
   elementos.syncButton.disabled = true;
   actualizarEstado("syncing");
+  let reintentoAutomatico = false;
+  let falloPermanente = false;
   try {
-    const { respuesta: respuestaInicial, cuerpo: instantaneaInicial } = await pedirJson(`${API_BASE}/incidencias`);
-    if (!respuestaInicial.ok) throw new Error("No se pudo consultar el servidor.");
-    await guardarInstantanea(instantaneaInicial);
+    let cursor = await leerCursor();
+    if (cursor === null) cursor = await tomarInstantaneaBase();
+    else cursor = await sincronizarEventos(cursor);
+    if (cursor === null) {
+      const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+      if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
+      await guardarInstantanea(cuerpo);
+    }
 
     const cola = (await leerTodo("pendientes")).sort((a, b) => a.orden - b.orden);
     const bloqueadas = new Set();
@@ -451,43 +976,48 @@ async function ejecutarSincronizacion() {
         bloqueadas.add(id);
         hayConflicto = true;
       } else if (!respuesta.ok) {
-        throw new Error(cuerpo.error || `El servidor respondió ${respuesta.status}.`);
+        throw crearErrorHttp(respuesta, cuerpo.error || `El servidor respondió ${respuesta.status}.`);
       } else {
         await guardarConfirmacion(cuerpo, fila.orden);
       }
     }
 
-    const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
-    if (!respuesta.ok) throw new Error("No se pudo actualizar la bitácora.");
-    await guardarInstantanea(cuerpo);
+    if (cursor !== null) cursor = await sincronizarEventos(cursor);
+    if (cursor === null) {
+      const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+      if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo actualizar la bitácora.");
+      await guardarInstantanea(cuerpo);
+    }
     const restantes = await leerTodo("pendientes");
     hayConflicto = hayConflicto || restantes.some((fila) => fila.conflicto);
-    retryDelay = 1000;
+    await guardarUltimoContacto();
+    reintentosFallidos = 0;
     actualizarEstado(hayConflicto ? "conflict" : "online");
   } catch (error) {
-    actualizarEstado("offline", error instanceof TypeError ? "Se reintentará cuando el servidor esté disponible." : error.message);
-    programarReintento();
+    reintentoAutomatico = error instanceof TypeError || !Number.isInteger(error.status)
+      || error.status === 408 || error.status === 429 || error.status >= 500;
+    falloPermanente = !reintentoAutomatico;
+    actualizarEstado(falloPermanente ? "error" : "offline",
+      reintentoAutomatico ? "Se reintentará cuando el servidor esté disponible." : error.message);
   } finally {
     syncInProgress = false;
     elementos.syncButton.disabled = false;
     await dibujar();
+    const restantes = await leerTodo("pendientes");
+    const hayConflicto = restantes.some((fila) => fila.conflicto);
+    if (reintentoAutomatico && navigator.onLine) {
+      programarReintento();
+    } else if (!falloPermanente && restantes.length && !hayConflicto) {
+      reintentosFallidos = 0;
+      programarReintento();
+    } else if (!restantes.length && !hayConflicto) {
+      limpiarReintento(true);
+    }
   }
-}
-
-function programarReintento() {
-  if (retryTimer !== null || !navigator.onLine) return;
-  retryTimer = window.setTimeout(() => {
-    retryTimer = null;
-    sincronizar();
-  }, retryDelay);
-  retryDelay = Math.min(retryDelay * 2, 60000);
 }
 
 function sincronizar() {
-  if (retryTimer !== null) {
-    window.clearTimeout(retryTimer);
-    retryTimer = null;
-  }
+  limpiarReintento();
   if (navigator.locks?.request) {
     return navigator.locks.request("bitacora-sincronizacion", ejecutarSincronizacion);
   }
@@ -496,7 +1026,13 @@ function sincronizar() {
 
 document.querySelector("#new-button").addEventListener("click", () => abrirFormulario());
 document.querySelector("#empty-new-button").addEventListener("click", () => abrirFormulario());
-document.querySelector("#sync-button").addEventListener("click", sincronizar);
+document.querySelector("#sync-button").addEventListener("click", sincronizarPorAccion);
+elementos.importButton.addEventListener("click", () => elementos.importFile.click());
+elementos.importFile.addEventListener("change", () => importarRespaldo(elementos.importFile.files[0]));
+elementos.exportButton.addEventListener("click", exportarRespaldo);
+elementos.csvExportButton.addEventListener("click", exportarCsv);
+elementos.searchInput.addEventListener("input", dibujar);
+elementos.stateFilter.addEventListener("change", dibujar);
 document.querySelector("#server-settings-button").addEventListener("click", abrirConfiguracionServidor);
 document.querySelector("#close-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => elementos.dialog.close());
@@ -505,23 +1041,25 @@ document.querySelector("#cancel-server-dialog").addEventListener("click", () => 
 elementos.form.addEventListener("submit", guardarFormulario);
 elementos.serverForm.addEventListener("submit", guardarConfiguracionServidor);
 elementos.lanShareInput.addEventListener("change", cambiarCompartirRed);
-window.addEventListener("online", sincronizar);
+window.addEventListener("online", sincronizarPorAccion);
 window.addEventListener("offline", () => {
-  if (retryTimer !== null) window.clearTimeout(retryTimer);
-  retryTimer = null;
+  limpiarReintento();
   actualizarEstado("offline");
 });
-window.addEventListener("focus", sincronizar);
+window.addEventListener("focus", sincronizarPorAccion);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") sincronizar();
+  if (document.visibilityState === "visible") sincronizarPorAccion();
 });
 
 async function iniciar() {
   try {
     db = await abrirBaseDeDatos();
+    await mostrarUltimoContacto();
+    let errorInicio = null;
     if (window.__TAURI__?.core?.invoke) {
       try {
         API_BASE = await window.__TAURI__.core.invoke("backend_url");
+        errorInicio = await window.__TAURI__.core.invoke("backend_startup_error");
       } catch {
         API_BASE = "http://127.0.0.1:0";
       }
@@ -529,6 +1067,10 @@ async function iniciar() {
     await refrescarCompartirRed();
     await dibujar();
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+    if (errorInicio) {
+      actualizarEstado("offline", `No se pudo iniciar el servidor local: ${errorInicio}`);
+      return;
+    }
     await sincronizar();
   } catch (error) {
     actualizarEstado("offline", error.message || "Este navegador no permite el almacenamiento local necesario.");

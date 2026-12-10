@@ -1,11 +1,15 @@
 import argparse
+from datetime import datetime, timezone
 import http.client
 import json
+import os
+from pathlib import Path
+import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from .modelo import ESTADOS, INCIDENCIAS, guardar, transaccion, validar_incidencia
+from .modelo import ESTADOS, INCIDENCIAS, guardar, transaccion, validar_cambio, validar_incidencia
 
 ESQUEMA = INCIDENCIAS + """
 CREATE TABLE IF NOT EXISTS pendientes (
@@ -13,6 +17,9 @@ CREATE TABLE IF NOT EXISTS pendientes (
     incidencia_id TEXT NOT NULL,
     cambio TEXT NOT NULL,
     conflicto TEXT
+);
+CREATE TABLE IF NOT EXISTS estado_sincronizacion (
+    clave TEXT PRIMARY KEY, valor TEXT NOT NULL
 );
 """
 
@@ -41,16 +48,255 @@ def editar(ruta, titulo, descripcion="", estado="abierta", incidencia_id=None):
         return incidencia
 
 
-def consultar(ruta):
+def consultar(ruta, buscar=None, estado=None):
     with transaccion(ruta, ESQUEMA) as db:
-        return {
-            "incidencias": [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")],
+        incidencias = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
+        pendientes = [
+            {
+                "cambio": json.loads(fila["cambio"]),
+                "conflicto": json.loads(fila["conflicto"]) if fila["conflicto"] else None,
+            }
+            for fila in db.execute("SELECT * FROM pendientes ORDER BY orden")
+        ]
+
+    criterio = buscar.strip().casefold() if buscar else ""
+    if not criterio and estado is None:
+        return {"incidencias": incidencias, "pendientes": pendientes}
+
+    por_id = {incidencia["id"]: incidencia for incidencia in incidencias}
+    cambios_por_id = {}
+    for fila in pendientes:
+        cambios_por_id.setdefault(fila["cambio"]["id"], []).append(fila["cambio"])
+
+    ids = set(por_id) | set(cambios_por_id)
+    seleccionados = set()
+    for incidencia_id in ids:
+        candidatos = ([por_id[incidencia_id]] if incidencia_id in por_id else [])
+        candidatos.extend(cambios_por_id.get(incidencia_id, []))
+        if any(
+            (not criterio or criterio in f"{item.get('titulo', '')} {item.get('descripcion', '')}".casefold())
+            and (estado is None or item.get("estado") == estado)
+            for item in candidatos
+        ):
+            seleccionados.add(incidencia_id)
+
+    return {
+        "incidencias": [item for item in incidencias if item["id"] in seleccionados],
+        "pendientes": [fila for fila in pendientes if fila["cambio"]["id"] in seleccionados],
+    }
+
+
+def exportar_respaldo(ruta, destino):
+    with transaccion(ruta, ESQUEMA) as db:
+        respaldo = {
+            "formato": "bitacora-cli-respaldo",
+            "version": 1,
+            "generado": datetime.now(timezone.utc).isoformat(),
+            "incidencias": [dict(fila) for fila in db.execute(
+                "SELECT * FROM incidencias ORDER BY id"
+            )],
             "pendientes": [
-                {"cambio": json.loads(fila["cambio"]),
-                 "conflicto": json.loads(fila["conflicto"]) if fila["conflicto"] else None}
+                {
+                    "orden": fila["orden"],
+                    "incidencia_id": fila["incidencia_id"],
+                    "cambio": json.loads(fila["cambio"]),
+                    "conflicto": json.loads(fila["conflicto"]) if fila["conflicto"] else None,
+                }
                 for fila in db.execute("SELECT * FROM pendientes ORDER BY orden")
             ],
+            "estado_sincronizacion": [dict(fila) for fila in db.execute(
+                "SELECT * FROM estado_sincronizacion ORDER BY clave"
+            )],
         }
+
+    destino = Path(destino)
+    if destino.resolve() == Path(ruta).resolve():
+        raise ValueError("El archivo de copia debe ser distinto de la base de datos local")
+    temporal = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=destino.parent,
+            prefix=f".{destino.name}.", suffix=".tmp", delete=False,
+        ) as archivo:
+            temporal = Path(archivo.name)
+            json.dump(respaldo, archivo, ensure_ascii=False, indent=2)
+            archivo.write("\n")
+        os.replace(temporal, destino)
+    finally:
+        if temporal is not None and temporal.exists():
+            temporal.unlink()
+    return {"archivo": str(destino), "incidencias": len(respaldo["incidencias"]),
+            "pendientes": len(respaldo["pendientes"])}
+
+
+def validar_respaldo_cli(datos):
+    if (not isinstance(datos, dict) or datos.get("formato") != "bitacora-cli-respaldo"
+            or datos.get("version") != 1
+            or not isinstance(datos.get("incidencias"), list)
+            or not isinstance(datos.get("pendientes"), list)
+            or not isinstance(datos.get("estado_sincronizacion"), list)):
+        raise ValueError("El archivo no es una copia de Bitácora CLI compatible")
+
+    ids = set()
+    for incidencia in datos["incidencias"]:
+        if not isinstance(incidencia, dict):
+            raise ValueError("El respaldo contiene una incidencia inválida")
+        try:
+            if str(UUID(incidencia.get("id", ""))) != incidencia["id"]:
+                raise ValueError
+            validar_incidencia(incidencia.get("titulo"), incidencia.get("descripcion"),
+                               incidencia.get("estado"))
+        except (ValueError, TypeError, KeyError) as error:
+            raise ValueError("El respaldo contiene una incidencia inválida") from error
+        if type(incidencia.get("version")) is not int or incidencia["version"] < 0:
+            raise ValueError("El respaldo contiene una versión de incidencia inválida")
+        if incidencia["id"] in ids:
+            raise ValueError("El respaldo contiene IDs de incidencia duplicados")
+        ids.add(incidencia["id"])
+
+    ordenes, operaciones = set(), set()
+    for fila in datos["pendientes"]:
+        if not isinstance(fila, dict) or type(fila.get("orden")) is not int or fila["orden"] < 1:
+            raise ValueError("El respaldo contiene una cola de cambios inválida")
+        cambio = fila.get("cambio")
+        try:
+            validar_cambio(cambio)
+        except (ValueError, TypeError, KeyError) as error:
+            raise ValueError("El respaldo contiene una operación inválida") from error
+        if fila.get("incidencia_id") != cambio["id"]:
+            raise ValueError("La cola contiene un ID de incidencia incoherente")
+        if cambio.get("accion") != "eliminar" and cambio["id"] not in ids:
+            raise ValueError("Una operación pendiente no tiene incidencia local")
+        if fila["orden"] in ordenes or cambio["operacion"] in operaciones:
+            raise ValueError("El respaldo contiene órdenes u operaciones duplicadas")
+        ordenes.add(fila["orden"])
+        operaciones.add(cambio["operacion"])
+        conflicto = fila.get("conflicto")
+        if conflicto is not None:
+            if (not isinstance(conflicto, dict) or not isinstance(conflicto.get("error"), str)
+                    or (conflicto.get("actual") is not None
+                        and not isinstance(conflicto["actual"], dict))):
+                raise ValueError("El respaldo contiene un conflicto inválido")
+            actual = conflicto.get("actual")
+            if actual is not None:
+                try:
+                    if str(UUID(actual.get("id", ""))) != actual["id"]:
+                        raise ValueError
+                    validar_incidencia(actual.get("titulo"), actual.get("descripcion"),
+                                       actual.get("estado"))
+                except (ValueError, TypeError, KeyError) as error:
+                    raise ValueError("El respaldo contiene una versión remota inválida") from error
+                if type(actual.get("version")) is not int or actual["version"] < 0:
+                    raise ValueError("El respaldo contiene una versión remota inválida")
+                if actual["id"] != cambio["id"]:
+                    raise ValueError("El conflicto no corresponde a la incidencia de la operación")
+
+    claves = set()
+    for fila in datos["estado_sincronizacion"]:
+        if (not isinstance(fila, dict) or not isinstance(fila.get("clave"), str)
+                or not isinstance(fila.get("valor"), str) or fila["clave"] in claves):
+            raise ValueError("El respaldo contiene metadatos de sincronización inválidos")
+        claves.add(fila["clave"])
+        if fila["clave"] == "cursor":
+            try:
+                cursor = int(fila["valor"])
+            except ValueError as error:
+                raise ValueError("El cursor de sincronización del respaldo es inválido") from error
+            if cursor < 0:
+                raise ValueError("El cursor de sincronización del respaldo es inválido")
+    return datos
+
+
+def restaurar_respaldo(ruta, origen):
+    try:
+        datos = validar_respaldo_cli(json.loads(Path(origen).read_text(encoding="utf-8")))
+    except json.JSONDecodeError as error:
+        raise ValueError("El archivo no contiene JSON válido") from error
+
+    with transaccion(ruta, ESQUEMA) as db:
+        db.execute("DELETE FROM incidencias")
+        db.execute("DELETE FROM pendientes")
+        db.execute("DELETE FROM estado_sincronizacion")
+        for incidencia in datos["incidencias"]:
+            guardar(db, incidencia)
+        for fila in datos["pendientes"]:
+            db.execute(
+                "INSERT INTO pendientes (orden, incidencia_id, cambio, conflicto) VALUES (?, ?, ?, ?)",
+                (fila["orden"], fila["incidencia_id"], json.dumps(fila["cambio"]),
+                 json.dumps(fila["conflicto"]) if fila.get("conflicto") is not None else None),
+            )
+        for fila in datos["estado_sincronizacion"]:
+            db.execute("INSERT INTO estado_sincronizacion (clave, valor) VALUES (?, ?)",
+                       (fila["clave"], fila["valor"]))
+    return {"restaurado": True, "incidencias": len(datos["incidencias"]),
+            "pendientes": len(datos["pendientes"])}
+
+
+def eliminar(ruta, incidencia_id):
+    with transaccion(ruta, ESQUEMA) as db:
+        fila = db.execute("SELECT * FROM incidencias WHERE id = ?", (incidencia_id,)).fetchone()
+        if fila is None:
+            raise ValueError("Incidencia desconocida en este cliente")
+        incidencia = dict(fila)
+        cambio = {campo: incidencia[campo] for campo in ("id", "titulo", "descripcion", "estado")}
+        cambio.update(operacion=str(uuid4()), version_base=incidencia["version"], accion="eliminar")
+        if len(json.dumps(cambio).encode()) > 65536:
+            raise ValueError("El cambio supera el límite de 65536 bytes")
+        db.execute("DELETE FROM incidencias WHERE id = ?", (incidencia_id,))
+        db.execute("INSERT INTO pendientes (incidencia_id, cambio) VALUES (?, ?)",
+                   (incidencia_id, json.dumps(cambio)))
+        return {"id": incidencia_id, "eliminada": True}
+
+
+def resolver(ruta, incidencia_id, opcion):
+    if opcion not in {"servidor", "local"}:
+        raise ValueError("La resolución debe ser 'servidor' o 'local'")
+    with transaccion(ruta, ESQUEMA) as db:
+        filas = db.execute(
+            "SELECT * FROM pendientes WHERE incidencia_id = ? ORDER BY orden", (incidencia_id,)
+        ).fetchall()
+        fila_conflicto = next((fila for fila in filas if fila["conflicto"]), None)
+        if fila_conflicto is None:
+            raise ValueError("Esta incidencia no tiene un conflicto pendiente")
+        conflicto = json.loads(fila_conflicto["conflicto"])
+        remoto = conflicto.get("actual")
+        local_fila = db.execute(
+            "SELECT * FROM incidencias WHERE id = ?", (incidencia_id,)
+        ).fetchone()
+        cambios = [json.loads(fila["cambio"]) for fila in filas]
+        es_eliminacion = any(cambio.get("accion") == "eliminar" for cambio in cambios)
+
+        db.execute("DELETE FROM pendientes WHERE incidencia_id = ?", (incidencia_id,))
+        if opcion == "servidor":
+            if remoto:
+                guardar(db, remoto)
+            else:
+                db.execute("DELETE FROM incidencias WHERE id = ?", (incidencia_id,))
+            return {"id": incidencia_id, "resolucion": "servidor"}
+
+        if es_eliminacion:
+            db.execute("DELETE FROM incidencias WHERE id = ?", (incidencia_id,))
+            if remoto is None:
+                return {"id": incidencia_id, "resolucion": "local", "estado": "ya_eliminada"}
+            plantilla = next(cambio for cambio in reversed(cambios)
+                             if cambio.get("accion") == "eliminar")
+            nueva = {campo: plantilla[campo] for campo in ("id", "titulo", "descripcion", "estado")}
+            nueva.update(operacion=str(uuid4()), version_base=remoto["version"], accion="eliminar")
+            db.execute("INSERT INTO pendientes (incidencia_id, cambio) VALUES (?, ?)",
+                       (incidencia_id, json.dumps(nueva)))
+            return {"id": incidencia_id, "resolucion": "local", "pendiente": "eliminar"}
+
+        if local_fila is None:
+            raise ValueError("No existe una versión local que se pueda conservar")
+        local = dict(local_fila)
+        version = remoto["version"] if remoto else 0
+        nueva = {campo: local[campo] for campo in ("id", "titulo", "descripcion", "estado")}
+        nueva.update(operacion=str(uuid4()), version_base=version)
+        local["version"] = version + 1
+        guardar(db, local)
+        db.execute("INSERT INTO pendientes (incidencia_id, cambio) VALUES (?, ?)",
+                   (incidencia_id, json.dumps(nueva)))
+        return {"id": incidencia_id, "resolucion": "local", "pendiente": "publicar"}
 
 
 def pedir(url, cambio=None):
@@ -60,12 +306,106 @@ def pedir(url, cambio=None):
         return json.load(respuesta)
 
 
+def guardar_instantanea(db, remotas):
+    cola = db.execute("SELECT incidencia_id FROM pendientes").fetchall()
+    ids_pendientes = {fila["incidencia_id"] for fila in cola}
+    ids_remotos = {fila["id"] for fila in remotas}
+    locales = db.execute("SELECT id FROM incidencias").fetchall()
+    for local in locales:
+        if local["id"] not in ids_remotos and local["id"] not in ids_pendientes:
+            db.execute("DELETE FROM incidencias WHERE id = ?", (local["id"],))
+    for remota in remotas:
+        if remota["id"] not in ids_pendientes:
+            guardar(db, remota)
+
+
+def tomar_instantanea_base(db, url):
+    try:
+        estado = pedir(url + "/eventos?solo_cursor=1")
+    except HTTPError as error:
+        with error:
+            if error.code == 404:
+                return None
+            raise
+    remotas = pedir(url + "/incidencias")
+    guardar_instantanea(db, remotas)
+    cursor = estado["cursor"]
+    db.execute("INSERT INTO estado_sincronizacion VALUES ('cursor', ?) "
+               "ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor", (str(cursor),))
+    return cursor
+
+
+def sincronizar_eventos(db, url, cursor):
+    reiniciado = False
+    while True:
+        try:
+            pagina = pedir(url + f"/eventos?desde={cursor}&limite=500")
+        except HTTPError as error:
+            with error:
+                if error.code == 404:
+                    return None
+                if error.code == 409 and not reiniciado:
+                    detalle = json.load(error)
+                    if detalle.get("error") == "cursor_fuera_de_rango":
+                        cursor = tomar_instantanea_base(db, url)
+                        if cursor is None:
+                            return None
+                        reiniciado = True
+                        continue
+                raise
+
+        if (not isinstance(pagina.get("eventos"), list)
+                or type(pagina.get("siguiente")) is not int
+                or type(pagina.get("cursor")) is not int
+                or type(pagina.get("completo")) is not bool
+                or pagina["siguiente"] < cursor
+                or pagina["siguiente"] > pagina["cursor"]
+                or (pagina["siguiente"] == cursor and not pagina["completo"])):
+            raise ValueError("El servidor devolvió una página de eventos inválida")
+        for evento in pagina["eventos"]:
+            pendiente = db.execute(
+                "SELECT 1 FROM pendientes WHERE incidencia_id = ? LIMIT 1", (evento["id"],)
+            ).fetchone()
+            if pendiente:
+                continue
+            if evento["incidencia"]:
+                guardar(db, evento["incidencia"])
+            else:
+                db.execute("DELETE FROM incidencias WHERE id = ?", (evento["id"],))
+        cursor = pagina["siguiente"]
+        db.execute("INSERT INTO estado_sincronizacion VALUES ('cursor', ?) "
+                   "ON CONFLICT(clave) DO UPDATE SET valor=excluded.valor", (str(cursor),))
+        if pagina["completo"]:
+            return cursor
+
+
 def sincronizar(ruta, url):
     url = url.rstrip("/")
+    cursor_preparado = False
+    cursor = None
     try:
         while True:
             # Serializa los envíos incluso si hay dos procesos usando el mismo archivo local.
             with transaccion(ruta, ESQUEMA) as db:
+                if not cursor_preparado:
+                    guardado = db.execute(
+                        "SELECT valor FROM estado_sincronizacion WHERE clave = 'cursor'"
+                    ).fetchone()
+                    try:
+                        cursor = int(guardado["valor"]) if guardado else None
+                    except ValueError:
+                        cursor = None
+                    if cursor is not None and cursor < 0:
+                        cursor = None
+                    if cursor is None:
+                        cursor = tomar_instantanea_base(db, url)
+                    cursor_preparado = True
+                if cursor is None:
+                    guardar_instantanea(db, pedir(url + "/incidencias"))
+                else:
+                    cursor = sincronizar_eventos(db, url, cursor)
+                    if cursor is None:
+                        guardar_instantanea(db, pedir(url + "/incidencias"))
                 fila = db.execute("""
                     SELECT p.* FROM pendientes p
                     WHERE NOT EXISTS (
@@ -75,12 +415,6 @@ def sincronizar(ruta, url):
                     ORDER BY p.orden LIMIT 1
                 """).fetchone()
                 if fila is None:
-                    for remota in pedir(url + "/incidencias"):
-                        pendiente = db.execute(
-                            "SELECT 1 FROM pendientes WHERE incidencia_id = ?", (remota["id"],)
-                        ).fetchone()
-                        if pendiente is None:
-                            guardar(db, remota)
                     return ("conflicto" if db.execute("SELECT 1 FROM pendientes LIMIT 1").fetchone()
                             else "sincronizado")
 
@@ -110,7 +444,20 @@ def main():
     editor.add_argument("--id")
     editor.add_argument("--descripcion", default="")
     editor.add_argument("--estado", choices=ESTADOS, default="abierta")
-    comandos.add_parser("listar")
+    borrador = comandos.add_parser("eliminar")
+    borrador.add_argument("id")
+    resolutor = comandos.add_parser("resolver")
+    resolutor.add_argument("id")
+    resolutor.add_argument("--usar", choices=("servidor", "local"), required=True)
+    listado = comandos.add_parser("listar")
+    listado.add_argument("--buscar", help="busca en títulos y descripciones locales")
+    listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
+    exportar = comandos.add_parser("exportar")
+    exportar.add_argument("archivo")
+    restaurar = comandos.add_parser("restaurar")
+    restaurar.add_argument("archivo")
+    restaurar.add_argument("--confirmar", action="store_true", required=True,
+                            help="confirma que se reemplazarán los datos locales")
     sync = comandos.add_parser("sincronizar")
     sync.add_argument("--url", default="http://127.0.0.1:8000")
     args = parser.parse_args()
@@ -118,11 +465,19 @@ def main():
         if args.comando == "guardar":
             resultado = editar(args.db, args.titulo, args.descripcion, args.estado, args.id)
         elif args.comando == "listar":
-            resultado = consultar(args.db)
+            resultado = consultar(args.db, args.buscar, args.estado)
+        elif args.comando == "eliminar":
+            resultado = eliminar(args.db, args.id)
+        elif args.comando == "resolver":
+            resultado = resolver(args.db, args.id, args.usar)
+        elif args.comando == "exportar":
+            resultado = exportar_respaldo(args.db, args.archivo)
+        elif args.comando == "restaurar":
+            resultado = restaurar_respaldo(args.db, args.archivo)
         else:
             resultado = {"estado": sincronizar(args.db, args.url)}
         print(json.dumps(resultado, ensure_ascii=False, indent=2))
-    except ValueError as error:
+    except (ValueError, OSError) as error:
         parser.error(str(error))
 
 

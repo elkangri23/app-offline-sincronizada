@@ -6,13 +6,18 @@ import socket
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from .modelo import INCIDENCIAS, guardar, transaccion, validar_cambio
 
 ESQUEMA = INCIDENCIAS + """
 CREATE TABLE IF NOT EXISTS operaciones (
     id TEXT PRIMARY KEY, cambio TEXT NOT NULL, respuesta TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS eventos (
+    cursor INTEGER PRIMARY KEY AUTOINCREMENT,
+    incidencia_id TEXT NOT NULL,
+    incidencia TEXT
 );
 """
 
@@ -25,6 +30,14 @@ ARCHIVOS_WEB = {
     "/service-worker.js": ("service-worker.js", "text/javascript; charset=utf-8"),
 }
 ORIGENES_TAURI = {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
+MAX_EVENTOS = 10000
+
+
+def registrar_evento(db, incidencia_id, incidencia):
+    db.execute("INSERT INTO eventos (incidencia_id, incidencia) VALUES (?, ?)",
+               (incidencia_id, json.dumps(incidencia) if incidencia else None))
+    db.execute("DELETE FROM eventos WHERE cursor <= "
+               "(SELECT COALESCE(MAX(cursor), 0) - ? FROM eventos)", (MAX_EVENTOS,))
 
 
 def aplicar(ruta, cambio):
@@ -46,9 +59,19 @@ def aplicar(ruta, cambio):
         if version != cambio["version_base"]:
             return 409, {"error": "conflicto_de_version", "actual": dict(actual) if actual else None}
 
+        if cambio.get("accion", "guardar") == "eliminar":
+            if actual:
+                db.execute("DELETE FROM incidencias WHERE id = ?", (cambio["id"],))
+            confirmacion = {"id": cambio["id"], "version": version + 1, "eliminada": True}
+            registrar_evento(db, cambio["id"], None)
+            db.execute("INSERT INTO operaciones VALUES (?, ?, ?)",
+                       (cambio["operacion"], contenido, json.dumps(confirmacion)))
+            return 200, confirmacion
+
         incidencia = {campo: cambio[campo] for campo in ("id", "titulo", "descripcion", "estado")}
         incidencia["version"] = version + 1
         guardar(db, incidencia)
+        registrar_evento(db, incidencia["id"], incidencia)
         db.execute("INSERT INTO operaciones VALUES (?, ?, ?)",
                    (cambio["operacion"], contenido, json.dumps(incidencia)))
         return 200, incidencia
@@ -82,7 +105,8 @@ class API(BaseHTTPRequestHandler):
         self.wfile.write(datos)
 
     def do_GET(self):
-        ruta = urlsplit(self.path).path
+        partes = urlsplit(self.path)
+        ruta = partes.path
         if ruta in ARCHIVOS_WEB:
             archivo, tipo = ARCHIVOS_WEB[ruta]
             datos = (WEB / archivo).read_bytes()
@@ -92,6 +116,45 @@ class API(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(datos)
+            return
+        if ruta == "/eventos":
+            parametros = parse_qs(partes.query)
+            if parametros.get("solo_cursor") == ["1"]:
+                with transaccion(self.server.ruta, ESQUEMA) as db:
+                    cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
+                self.responder(200, {"cursor": cursor})
+                return
+            try:
+                desde = int(parametros.get("desde", ["0"])[0])
+                limite = int(parametros.get("limite", ["500"])[0])
+                if not 0 <= desde < 2**63 - 1 or not 1 <= limite <= 1000:
+                    raise ValueError
+            except ValueError:
+                self.responder(400, {"error": "cursor_o_limite_invalido"})
+                return
+            with transaccion(self.server.ruta, ESQUEMA) as db:
+                cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
+                minimo = db.execute("SELECT MIN(cursor) FROM eventos").fetchone()[0]
+                if desde > cursor or (minimo is not None and desde < minimo - 1):
+                    self.responder(409, {"error": "cursor_fuera_de_rango"})
+                    return
+                filas = db.execute(
+                    "SELECT cursor, incidencia_id, incidencia FROM eventos "
+                    "WHERE cursor > ? AND cursor <= ? ORDER BY cursor LIMIT ?",
+                    (desde, cursor, limite),
+                ).fetchall()
+            eventos = [{
+                "cursor": fila["cursor"],
+                "id": fila["incidencia_id"],
+                "incidencia": json.loads(fila["incidencia"]) if fila["incidencia"] else None,
+            } for fila in filas]
+            siguiente = filas[-1]["cursor"] if filas else desde
+            self.responder(200, {
+                "eventos": eventos,
+                "cursor": cursor,
+                "siguiente": siguiente,
+                "completo": siguiente >= cursor,
+            })
             return
         if ruta != "/incidencias":
             self.responder(404, {"error": "ruta_desconocida"})
@@ -114,7 +177,7 @@ class API(BaseHTTPRequestHandler):
         self.responder(estado, contenido)
 
     def do_OPTIONS(self):
-        if urlsplit(self.path).path not in {"/incidencias", "/cambios"}:
+        if urlsplit(self.path).path not in {"/incidencias", "/cambios", "/eventos"}:
             self.responder(404, {"error": "ruta_desconocida"})
             return
         self.send_response(204 if self.headers.get("Origin") in ORIGENES_TAURI else 403)

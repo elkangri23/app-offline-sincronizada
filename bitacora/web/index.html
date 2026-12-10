@@ -29,8 +29,14 @@
             <h1 id="page-title">Incidencias</h1>
             <p class="subtitle">Anota lo que ocurre. Tus cambios se guardan aquí y se sincronizan cuando vuelve la conexión.</p>
           </div>
-          <button class="button button-primary" id="new-button" type="button"><span aria-hidden="true">＋</span> Nueva incidencia</button>
+          <div class="intro-actions">
+            <button class="button button-secondary" id="import-button" type="button">Restaurar copia</button>
+            <button class="button button-secondary" id="export-button" type="button">Exportar copia</button>
+            <button class="button button-primary" id="new-button" type="button"><span aria-hidden="true">＋</span> Nueva incidencia</button>
+            <input id="import-file" type="file" accept="application/json,.json" hidden>
+          </div>
         </div>
+        <p class="export-status" id="export-status" role="status" aria-live="polite" hidden></p>
       </section>
 
       <section class="sync-card" aria-label="Estado de sincronización">
@@ -43,7 +49,16 @@
 
       <section class="list-section" aria-labelledby="list-title">
         <div class="section-heading"><h2 id="list-title">Tu bitácora</h2><span class="count" id="issue-count">0 incidencias</span></div>
+        <div class="list-tools" id="list-tools" hidden>
+          <label class="search-field"><span class="sr-only">Buscar incidencias</span><span aria-hidden="true">⌕</span><input id="search-input" type="search" placeholder="Buscar por título o descripción" autocomplete="off"></label>
+          <label class="filter-field"><span class="sr-only">Filtrar por estado</span><select id="state-filter"><option value="">Todos los estados</option><option value="abierta">Abiertas</option><option value="en_curso">En curso</option><option value="cerrada">Cerradas</option></select></label>
+          <button class="button button-secondary" id="csv-export-button" type="button">Exportar CSV</button>
+        </div>
         <div id="issue-list" class="issue-list" aria-live="polite"></div>
+        <div id="filter-empty-state" class="filter-empty-state" hidden>
+          <h3>No hay coincidencias</h3>
+          <p>Prueba con otro texto o cambia el filtro de estado.</p>
+        </div>
         <div id="empty-state" class="empty-state" hidden>
           <span class="empty-icon" aria-hidden="true">✳</span>
           <h3>Aún no hay incidencias</h3>
@@ -52,12 +67,13 @@
         </div>
       </section>
 
-      <footer class="footer"><span>Los cambios se guardan primero en este dispositivo.</span><span id="pending-count">Todo al día</span></footer>
+      <footer class="footer"><span>Los cambios se guardan primero en este dispositivo.</span><span id="last-sync" role="status" aria-live="polite">Último contacto correcto: aún no realizado</span><span id="pending-count">Todo al día</span></footer>
     </main>
 
     <dialog id="issue-dialog" class="dialog">
       <form id="issue-form" method="dialog">
         <div class="dialog-heading"><div><p class="eyebrow">BITÁCORA</p><h2 id="dialog-title">Nueva incidencia</h2></div><button class="icon-button" id="close-dialog" type="button" aria-label="Cerrar">×</button></div>
+        <div class="settings-help" id="merge-help" hidden></div>
         <label for="title-input">Título</label>
         <input id="title-input" name="titulo" maxlength="160" required placeholder="¿Qué ha ocurrido?" autocomplete="off">
         <label for="description-input">Descripción <span class="optional">(opcional)</span></label>

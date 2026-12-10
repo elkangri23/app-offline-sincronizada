@@ -66,13 +66,35 @@ python3 -m bitacora.servidor --db servidor.sqlite
 # Terminal 2 (se puede guardar y listar con el servidor apagado)
 python3 -m bitacora.cliente --db ana.sqlite guardar "Impresora desconectada" --descripcion "Revisar el cable"
 python3 -m bitacora.cliente --db ana.sqlite listar
+python3 -m bitacora.cliente --db ana.sqlite listar --buscar cable --estado abierta
 python3 -m bitacora.cliente --db ana.sqlite sincronizar
 python3 -m bitacora.cliente --db otro.sqlite sincronizar
 python3 -m bitacora.cliente --db otro.sqlite listar
 ```
 
 Para editar, repite `guardar` con `--id UUID` y los valores completos de la
-incidencia. Los estados son `abierta`, `en_curso` y `cerrada`.
+incidencia. Para eliminar una incidencia local y poner la operación en cola,
+usa `python3 -m bitacora.cliente --db ana.sqlite eliminar UUID`. La eliminación
+se replica al servidor en la siguiente sincronización. Los estados son `abierta`,
+`en_curso` y `cerrada`.
+
+Si `listar` muestra un conflicto, conserva una de las versiones y reintenta:
+
+```bash
+python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar servidor
+python3 -m bitacora.cliente --db ana.sqlite resolver UUID --usar local
+python3 -m bitacora.cliente --db ana.sqlite sincronizar
+python3 -m bitacora.cliente --db ana.sqlite exportar ana-respaldo.json
+python3 -m bitacora.cliente --db ana.sqlite restaurar ana-respaldo.json --confirmar
+```
+
+La opción `local` vuelve a poner la edición o eliminación en la cola con la
+versión actual del servidor como base. `servidor` descarta la cola local de esa
+incidencia y conserva lo que hay en el servidor.
+`exportar` guarda incidencias, operaciones pendientes, conflictos y el cursor
+local en un JSON. `restaurar` valida la copia y reemplaza la base local dentro
+de una transacción; exige `--confirmar` porque elimina el estado actual del
+cliente antes de cargar el respaldo.
 
 | Componente | Responsabilidad |
 | --- | --- |
@@ -84,9 +106,13 @@ incidencia. Los estados son `abierta`, `en_curso` y `cerrada`.
 ### Contrato y sincronización
 
 - `GET /incidencias` devuelve una instantánea con `id`, `titulo`, `descripcion`, `estado` y `version`.
+- Los títulos admiten hasta 160 caracteres y las descripciones hasta 4 000; el servidor y la CLI aplican los mismos límites que el formulario web.
+- `GET /eventos?solo_cursor=1` devuelve el cursor actual. `GET /eventos?desde=N&limite=500` entrega cambios en orden, con el cursor siguiente y el indicador de última página. Los clientes hacen una instantánea al inicializar o si el cursor deja de ser válido; después aplican solo los eventos nuevos, incluidas las eliminaciones.
+- El servidor conserva los 10 000 eventos más recientes en SQLite. Si un cliente lleva tanto tiempo desconectado que su cursor ya no está en el historial, recibe una respuesta para tomar una nueva instantánea y continuar desde el cursor actual. Las claves de idempotencia se conservan en la tabla de operaciones para aceptar reintentos tardíos.
 - `POST /cambios` recibe `operacion` (UUID estable del envío), `id` (UUID de la incidencia), `titulo`, `descripcion`, `estado` y `version_base` (0 al crear). Devuelve la incidencia confirmada con HTTP 200. Un reenvío idéntico devuelve la confirmación guardada, incluso tras reiniciar el servidor. Una versión base obsoleta devuelve HTTP 409 con la incidencia actual.
-- El cliente guarda la incidencia y su operación en una sola transacción. Envía por orden y retira cada operación tras recibir la confirmación. Si se corta la conexión, la siguiente ejecución de `sincronizar` vuelve a usar el mismo UUID.
-- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. Las demás pueden sincronizarse. En esta iteración la resolución queda pendiente y la descarga usa la instantánea completa.
+- Para eliminar, el mismo contrato acepta `accion: "eliminar"`. El servidor elimina la incidencia solo si coincide `version_base`, y guarda la confirmación idempotente para tolerar reenvíos. Las ediciones concurrentes devuelven HTTP 409 y quedan visibles para resolverlas desde el cliente web.
+- El cliente guarda la incidencia y su operación en una sola transacción. Envía por orden y retira cada operación tras recibir la confirmación. Si se corta la conexión, la siguiente ejecución de `sincronizar` vuelve a usar el mismo UUID. Cada cliente conserva su cursor de descarga localmente y no vuelve a pedir la instantánea completa en cada sincronización.
+- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. La CLI permite resolverlo eligiendo el servidor o reponiendo la versión local en la cola; la web ofrece esas opciones y un formulario para combinar los campos de ambas versiones.
 
 ### Prueba reproducible
 
@@ -109,11 +135,31 @@ las incidencias y la cola de cambios en IndexedDB, así que las ediciones se
 conservan al cerrar el navegador y se pueden hacer sin conexión. Al volver a
 abrir la página o recuperar la conexión, intenta sincronizar automáticamente.
 También se puede usar **Sincronizar ahora** para reintentar manualmente.
+Si el servidor no responde, la app reintenta automáticamente cada vez más
+espaciado, hasta un minuto entre intentos. Los errores que requieren corregir
+un cambio pendiente se muestran para que no se repitan automáticamente.
+El pie de la página muestra cuándo fue el último contacto correcto con el
+servidor y conserva esa hora al reiniciar el navegador.
+La lista permite buscar por título o descripción y filtrar por estado; ambos
+filtros funcionan sobre los datos locales y siguen disponibles sin conexión.
+**Exportar CSV** descarga las incidencias visibles con sus versiones y estado
+de sincronización, siguiendo los filtros activos.
+**Exportar copia** descarga un JSON con las incidencias, los cambios pendientes
+y los conflictos guardados en este dispositivo; se puede generar sin conexión.
+**Restaurar copia** valida ese JSON y reemplaza el estado local tras confirmarlo.
+La cola restaurada se reanuda contra el servidor que esté seleccionado.
 
 Si dos dispositivos editan la misma incidencia a partir de versiones distintas,
 la interfaz conserva los cambios locales y muestra una opción para elegir la
-versión del servidor o volver a publicar la versión local. El resto de las
+versión del servidor o volver a publicar la versión local. La tarjeta de
+conflicto muestra estado, título y descripción de la versión remota para
+compararla con la local; también permite abrir un formulario de combinación
+manual que empieza con los campos locales y publica el resultado contra la
+versión remota observada. El resto de las
 incidencias puede seguir sincronizándose mientras se resuelve el conflicto.
+Las incidencias también se pueden eliminar sin conexión. Si otro dispositivo
+las edita antes de que llegue la eliminación, la app muestra el conflicto y
+permite conservar la versión del servidor o confirmar la eliminación.
 
 ```bash
 python3 -m bitacora.servidor --db servidor.sqlite
@@ -173,6 +219,11 @@ de abrir Tauri. Para crear el instalador MSI:
 npm run desktop:build
 ```
 
+El workflow **Build Windows MSI** también genera el instalador en GitHub Actions
+al abrir un pull request hacia `main`, subir cambios a `main` o ejecutarse
+manualmente. Descarga el archivo `bitacora-windows-msi` desde los artefactos de
+la ejecución; se conserva durante 14 días.
+
 Para conectar el cliente de escritorio a un servidor de otro equipo, pulsa
 **Servidor** en la ventana e introduce su dirección, por ejemplo
 `http://192.168.1.20:8000`. En el equipo anfitrión, inicia el servidor en modo
@@ -192,7 +243,7 @@ opción queda guardada para el siguiente inicio.
 El modo de red local no ofrece autenticación ni cifrado TLS; úsalo solo en una
 red de confianza y con datos de prueba. Si el servidor incluido no se puede
 iniciar, la ventana sigue permitiendo guardar incidencias localmente y muestra
-el estado sin conexión.
+el motivo del fallo junto al estado sin conexión.
 
 ### Comprobar los reintentos automáticos
 

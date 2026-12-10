@@ -18,6 +18,7 @@ struct BackendState {
     proceso: Mutex<Option<CommandChild>>,
     compartir: Mutex<bool>,
     direcciones_lan: Mutex<Vec<String>>,
+    error_inicio: Mutex<Option<String>>,
     datos: PathBuf,
     archivo_configuracion: PathBuf,
     archivo_compartir: PathBuf,
@@ -30,6 +31,15 @@ fn backend_url(backend: State<'_, BackendState>) -> Result<String, String> {
         .lock()
         .map(|url| url.clone())
         .map_err(|_| "No se pudo leer la configuración del servidor.".into())
+}
+
+#[tauri::command]
+fn backend_startup_error(backend: State<'_, BackendState>) -> Result<Option<String>, String> {
+    backend
+        .error_inicio
+        .lock()
+        .map(|error| error.clone())
+        .map_err(|_| "No se pudo leer el estado del servidor local.".into())
 }
 
 fn validar_url(valor: &str) -> Result<Option<String>, String> {
@@ -322,10 +332,10 @@ fn main() {
                 .ok()
                 .and_then(|valor| validar_url(&valor).ok().flatten())
                 .filter(|url| !es_servidor_local(url));
-            let (url, proceso, compartir, direcciones_lan) = match remoto {
-                Some(url) => (url, None, false, Vec::new()),
+            let (url, proceso, compartir, direcciones_lan, error_inicio) = match remoto {
+                Some(url) => (url, None, false, Vec::new(), None),
                 None if servicio_disponible() => {
-                    ("http://127.0.0.1:8000".into(), None, false, Vec::new())
+                    ("http://127.0.0.1:8000".into(), None, false, Vec::new(), None)
                 }
                 None => {
                     let host = if solicitado_compartir {
@@ -333,9 +343,18 @@ fn main() {
                     } else {
                         "127.0.0.1"
                     };
-                    iniciar_servidor(app.handle(), &datos, host)
-                        .map(|(url, proceso, ips)| (url, proceso, solicitado_compartir, ips))
-                        .unwrap_or_else(|_| ("http://127.0.0.1:0".into(), None, false, Vec::new()))
+                    match iniciar_servidor(app.handle(), &datos, host) {
+                        Ok((url, proceso, ips)) => {
+                            (url, proceso, solicitado_compartir, ips, None)
+                        }
+                        Err(error) => (
+                            "http://127.0.0.1:0".into(),
+                            None,
+                            false,
+                            Vec::new(),
+                            Some(error),
+                        ),
+                    }
                 }
             };
             app.manage(BackendState {
@@ -343,6 +362,7 @@ fn main() {
                 proceso: Mutex::new(proceso),
                 compartir: Mutex::new(compartir),
                 direcciones_lan: Mutex::new(direcciones_lan),
+                error_inicio: Mutex::new(error_inicio),
                 datos,
                 archivo_configuracion,
                 archivo_compartir,
@@ -351,6 +371,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             backend_url,
+            backend_startup_error,
             set_backend_url,
             backend_lan_status,
             set_lan_sharing

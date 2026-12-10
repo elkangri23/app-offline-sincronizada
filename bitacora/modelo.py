@@ -3,19 +3,26 @@ from contextlib import contextmanager
 from uuid import UUID
 
 ESTADOS = ("abierta", "en_curso", "cerrada")
+MAX_TITULO = 160
+MAX_DESCRIPCION = 4000
 
 
 def validar_incidencia(titulo, descripcion, estado):
     if not isinstance(titulo, str) or not titulo.strip():
         raise ValueError("El título es obligatorio")
-    if not isinstance(descripcion, str) or estado not in ESTADOS:
+    if len(titulo) > MAX_TITULO:
+        raise ValueError(f"El título no puede superar {MAX_TITULO} caracteres")
+    if not isinstance(descripcion, str):
+        raise ValueError("La descripción debe ser texto")
+    if len(descripcion) > MAX_DESCRIPCION:
+        raise ValueError(f"La descripción no puede superar {MAX_DESCRIPCION} caracteres")
+    if estado not in ESTADOS:
         raise ValueError("Descripción o estado inválido")
 
 
 def validar_cambio(cambio):
-    if not isinstance(cambio, dict) or set(cambio) != {
-        "operacion", "id", "titulo", "descripcion", "estado", "version_base"
-    }:
+    campos = {"operacion", "id", "titulo", "descripcion", "estado", "version_base"}
+    if not isinstance(cambio, dict) or set(cambio) not in (campos, campos | {"accion"}):
         raise ValueError("Formato de cambio inválido")
     for campo in ("operacion", "id"):
         valor = cambio[campo]
@@ -24,6 +31,9 @@ def validar_cambio(cambio):
     base = cambio["version_base"]
     if type(base) is not int or not 0 <= base < 2**63 - 1:
         raise ValueError("Versión base inválida")
+    accion = cambio.get("accion", "guardar")
+    if not isinstance(accion, str) or accion not in {"guardar", "eliminar"}:
+        raise ValueError("Acción inválida")
     validar_incidencia(cambio["titulo"], cambio["descripcion"], cambio["estado"])
 
 

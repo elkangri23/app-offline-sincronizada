@@ -1,6 +1,12 @@
 import argparse
+import ipaddress
 import json
+import os
+import socket
+import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
 
 from .modelo import INCIDENCIAS, guardar, transaccion, validar_cambio
 
@@ -9,6 +15,16 @@ CREATE TABLE IF NOT EXISTS operaciones (
     id TEXT PRIMARY KEY, cambio TEXT NOT NULL, respuesta TEXT NOT NULL
 );
 """
+
+WEB = Path(__file__).with_name("web")
+ARCHIVOS_WEB = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json; charset=utf-8"),
+    "/service-worker.js": ("service-worker.js", "text/javascript; charset=utf-8"),
+}
+ORIGENES_TAURI = {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
 
 
 def aplicar(ruta, cambio):
@@ -39,16 +55,45 @@ def aplicar(ruta, cambio):
 
 
 class API(BaseHTTPRequestHandler):
+    def log_message(self, formato, *argumentos):
+        # La aplicación de escritorio ejecuta el servidor sin una consola visible.
+        if sys.stderr is not None:
+            super().log_message(formato, *argumentos)
+
+    def permitir_origen_tauri(self):
+        origen = self.headers.get("Origin")
+        if origen not in ORIGENES_TAURI:
+            return False
+        self.send_header("Access-Control-Allow-Origin", origen)
+        self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        if self.headers.get("Access-Control-Request-Private-Network") == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        return True
+
     def responder(self, estado, contenido):
         datos = json.dumps(contenido).encode()
         self.send_response(estado)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(datos)))
+        self.permitir_origen_tauri()
         self.end_headers()
         self.wfile.write(datos)
 
     def do_GET(self):
-        if self.path != "/incidencias":
+        ruta = urlsplit(self.path).path
+        if ruta in ARCHIVOS_WEB:
+            archivo, tipo = ARCHIVOS_WEB[ruta]
+            datos = (WEB / archivo).read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", tipo)
+            self.send_header("Content-Length", str(len(datos)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(datos)
+            return
+        if ruta != "/incidencias":
             self.responder(404, {"error": "ruta_desconocida"})
             return
         with transaccion(self.server.ruta, ESQUEMA) as db:
@@ -56,7 +101,7 @@ class API(BaseHTTPRequestHandler):
         self.responder(200, filas)
 
     def do_POST(self):
-        if self.path != "/cambios":
+        if urlsplit(self.path).path != "/cambios":
             self.responder(404, {"error": "ruta_desconocida"})
             return
         try:
@@ -68,21 +113,79 @@ class API(BaseHTTPRequestHandler):
             estado, contenido = 400, {"error": str(error)}
         self.responder(estado, contenido)
 
+    def do_OPTIONS(self):
+        if urlsplit(self.path).path not in {"/incidencias", "/cambios"}:
+            self.responder(404, {"error": "ruta_desconocida"})
+            return
+        self.send_response(204 if self.headers.get("Origin") in ORIGENES_TAURI else 403)
+        permitido = self.permitir_origen_tauri()
+        if not permitido:
+            self.send_header("Content-Length", "0")
+        self.end_headers()
 
-def crear_servidor(ruta, puerto=8000, manejador=API):
-    servidor = ThreadingHTTPServer(("127.0.0.1", puerto), manejador)
+
+def crear_servidor(ruta, puerto=8000, manejador=API, host="127.0.0.1"):
+    servidor = ThreadingHTTPServer((host, puerto), manejador)
     servidor.ruta = ruta
     return servidor
 
 
-if __name__ == "__main__":
+def directorio_datos():
+    identificador = "es.localfirst.bitacora"
+    if os.name == "nt":
+        base = Path(os.environ.get("APPDATA", Path.home() / "AppData" / "Roaming"))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    return base / identificador
+
+
+def direcciones_lan():
+    try:
+        return sorted({
+            resultado[4][0]
+            for resultado in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)
+            if not ipaddress.ip_address(resultado[4][0]).is_loopback
+            and not ipaddress.ip_address(resultado[4][0]).is_link_local
+        })
+    except OSError:
+        return []
+
+
+def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--db", default="servidor.sqlite")
+    parser.add_argument("--db", help="Ruta SQLite. Por defecto usa la carpeta de datos de Bitácora.")
     parser.add_argument("--puerto", type=int, default=8000)
+    parser.add_argument("--puerto-archivo")
+    parser.add_argument(
+        "--host", default="127.0.0.1",
+        help="Dirección donde escuchar. Usa 0.0.0.0 para permitir acceso desde la red local.",
+    )
     args = parser.parse_args()
-    with crear_servidor(args.db, args.puerto) as servidor:
-        print(f"API en http://127.0.0.1:{servidor.server_port}", flush=True)
+    ruta_db = Path(args.db) if args.db else directorio_datos() / "servidor.sqlite"
+    ruta_db.parent.mkdir(parents=True, exist_ok=True)
+    with crear_servidor(str(ruta_db), args.puerto, host=args.host) as servidor:
+        puerto = servidor.server_port
+        ips_lan = direcciones_lan() if args.host == "0.0.0.0" else []
+        if args.puerto_archivo:
+            contenido_puerto = "\n".join([str(puerto), *ips_lan])
+            Path(args.puerto_archivo).write_text(contenido_puerto, encoding="ascii")
+        if sys.stdout is not None:
+            print(f"Bitácora en http://127.0.0.1:{puerto}", flush=True)
+        if args.host == "0.0.0.0":
+            if sys.stdout is not None:
+                if ips_lan:
+                    for direccion in ips_lan:
+                        print(f"Acceso en la red local: http://{direccion}:{puerto}", flush=True)
+                else:
+                    print("Busca la dirección IPv4 de este equipo para abrirlo desde otro dispositivo.", flush=True)
+                print("Aviso: este modo no tiene autenticación; úsalo solo en una red de confianza.", flush=True)
         try:
             servidor.serve_forever()
         except KeyboardInterrupt:
             pass
+
+
+if __name__ == "__main__":
+    main()

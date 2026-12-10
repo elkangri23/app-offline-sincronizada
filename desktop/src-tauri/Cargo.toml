@@ -1,0 +1,14 @@
+[package]
+name = "bitacora-desktop"
+version = "0.1.0"
+description = "Cliente de escritorio para la bitácora offline sincronizada"
+authors = ["App offline sincronizada"]
+edition = "2021"
+rust-version = "1.77.2"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-shell = "2"

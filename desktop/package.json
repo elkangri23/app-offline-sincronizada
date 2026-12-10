@@ -1,0 +1,14 @@
+{
+  "name": "bitacora-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Cliente de escritorio para la bitácora offline sincronizada",
+  "scripts": {
+    "desktop:server": ".venv\\Scripts\\python.exe build_server.py",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

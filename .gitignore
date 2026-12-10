@@ -1,2 +1,15 @@
 __pycache__/
 *.sqlite*
+desktop/node_modules/
+desktop/.venv/
+desktop/.pyinstaller-build/
+desktop/src-tauri/target/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/schemas/
+desktop/src-tauri/icons/android/
+desktop/src-tauri/icons/ios/
+desktop/src-tauri/icons/64x64.png
+desktop/src-tauri/icons/Square*.png
+desktop/src-tauri/icons/StoreLogo.png
+desktop/src-tauri/icons/icon.icns
+desktop/src-tauri/icons/icon.png

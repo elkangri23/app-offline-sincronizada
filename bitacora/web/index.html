@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f4f2eb">
+    <meta name="description" content="Bitácora de incidencias que puedes usar y sincronizar sin conexión.">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="stylesheet" href="/styles.css">
+    <title>Bitácora · incidencias</title>
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <main class="page">
+      <header class="topbar">
+        <a class="wordmark" href="/" aria-label="Bitácora, inicio"><span class="mark" aria-hidden="true">B</span> bitácora</a>
+        <div class="topbar-actions">
+          <button class="text-button server-settings-button" id="server-settings-button" type="button">Servidor</button>
+          <div class="connection" id="connection" role="status" aria-live="polite">
+            <span class="connection-dot" aria-hidden="true"></span><span id="connection-label">Preparando…</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="intro" aria-labelledby="page-title">
+        <p class="eyebrow">ESPACIO COMPARTIDO <span aria-hidden="true">·</span> DEMO LOCAL-FIRST</p>
+        <div class="intro-row">
+          <div>
+            <h1 id="page-title">Incidencias</h1>
+            <p class="subtitle">Anota lo que ocurre. Tus cambios se guardan aquí y se sincronizan cuando vuelve la conexión.</p>
+          </div>
+          <button class="button button-primary" id="new-button" type="button"><span aria-hidden="true">＋</span> Nueva incidencia</button>
+        </div>
+      </section>
+
+      <section class="sync-card" aria-label="Estado de sincronización">
+        <div class="sync-copy">
+          <span class="sync-icon" aria-hidden="true">↗</span>
+          <div><strong id="sync-title">Cambios guardados en este dispositivo</strong><p id="sync-detail">La sincronización se iniciará en cuanto el servidor esté disponible.</p></div>
+        </div>
+        <button class="button button-secondary" id="sync-button" type="button">Sincronizar ahora</button>
+      </section>
+
+      <section class="list-section" aria-labelledby="list-title">
+        <div class="section-heading"><h2 id="list-title">Tu bitácora</h2><span class="count" id="issue-count">0 incidencias</span></div>
+        <div id="issue-list" class="issue-list" aria-live="polite"></div>
+        <div id="empty-state" class="empty-state" hidden>
+          <span class="empty-icon" aria-hidden="true">✳</span>
+          <h3>Aún no hay incidencias</h3>
+          <p>Empieza con una nota. Se guardará en este dispositivo, incluso sin conexión.</p>
+          <button class="button button-secondary" id="empty-new-button" type="button">Crear la primera incidencia</button>
+        </div>
+      </section>
+
+      <footer class="footer"><span>Los cambios se guardan primero en este dispositivo.</span><span id="pending-count">Todo al día</span></footer>
+    </main>
+
+    <dialog id="issue-dialog" class="dialog">
+      <form id="issue-form" method="dialog">
+        <div class="dialog-heading"><div><p class="eyebrow">BITÁCORA</p><h2 id="dialog-title">Nueva incidencia</h2></div><button class="icon-button" id="close-dialog" type="button" aria-label="Cerrar">×</button></div>
+        <label for="title-input">Título</label>
+        <input id="title-input" name="titulo" maxlength="160" required placeholder="¿Qué ha ocurrido?" autocomplete="off">
+        <label for="description-input">Descripción <span class="optional">(opcional)</span></label>
+        <textarea id="description-input" name="descripcion" rows="4" maxlength="4000" placeholder="Añade contexto o próximos pasos…"></textarea>
+        <label for="state-input">Estado</label>
+        <select id="state-input" name="estado"><option value="abierta">Abierta</option><option value="en_curso">En curso</option><option value="cerrada">Cerrada</option></select>
+        <p class="form-error" id="form-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="button button-secondary" id="cancel-dialog" type="button">Cancelar</button><button class="button button-primary" id="save-button" type="submit">Guardar incidencia</button></div>
+      </form>
+    </dialog>
+
+    <dialog id="server-dialog" class="dialog">
+      <form id="server-form" method="dialog">
+        <div class="dialog-heading"><div><p class="eyebrow">CONEXIÓN</p><h2>Servidor de Bitácora</h2></div><button class="icon-button" id="close-server-dialog" type="button" aria-label="Cerrar">×</button></div>
+        <label for="server-url-input">Dirección del servidor</label>
+        <input id="server-url-input" name="servidor" type="url" inputmode="url" placeholder="http://192.168.1.20:8000" autocomplete="url">
+        <p class="settings-help">Deja el campo vacío para usar el servidor de esta página. En escritorio, el valor vacío usa el servidor local de Bitácora.</p>
+        <div class="lan-share-control" id="lan-share-control" hidden>
+          <label class="lan-share-label" for="lan-share-input"><input id="lan-share-input" type="checkbox"> Permitir acceso desde la red local</label>
+          <p class="settings-help">Al activarlo, otros equipos de tu red podrán abrir esta bitácora. No hay autenticación ni cifrado.</p>
+          <p class="lan-share-status" id="lan-share-status" role="status" aria-live="polite"></p>
+        </div>
+        <p class="form-error" id="server-error" role="alert" hidden></p>
+        <div class="dialog-actions"><button class="button button-secondary" id="cancel-server-dialog" type="button">Cancelar</button><button class="button button-primary" id="save-server-button" type="submit">Guardar servidor</button></div>
+      </form>
+    </dialog>
+  </body>
+</html>

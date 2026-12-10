@@ -1,0 +1,11 @@
+{
+  "name": "Bitácora de incidencias",
+  "short_name": "Bitácora",
+  "description": "Bitácora compartida de incidencias que puedes usar sin conexión.",
+  "lang": "es",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f4f2eb",
+  "theme_color": "#f4f2eb"
+}

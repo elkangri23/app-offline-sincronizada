@@ -101,3 +101,95 @@ reinicia el servidor con el mismo archivo SQLite y reenvía desde el cliente.
 El resultado esperado es una sola incidencia en versión 1 y una cola vacía.
 La segunda prueba verifica el orden de las ediciones y que un conflicto entre
 dos clientes conserva ambas versiones mientras una incidencia independiente se sincroniza.
+
+## Cliente web
+
+El servidor también sirve una interfaz web en `http://127.0.0.1:8000`. Guarda
+las incidencias y la cola de cambios en IndexedDB, así que las ediciones se
+conservan al cerrar el navegador y se pueden hacer sin conexión. Al volver a
+abrir la página o recuperar la conexión, intenta sincronizar automáticamente.
+También se puede usar **Sincronizar ahora** para reintentar manualmente.
+
+Si dos dispositivos editan la misma incidencia a partir de versiones distintas,
+la interfaz conserva los cambios locales y muestra una opción para elegir la
+versión del servidor o volver a publicar la versión local. El resto de las
+incidencias puede seguir sincronizándose mientras se resuelve el conflicto.
+
+```bash
+python3 -m bitacora.servidor --db servidor.sqlite
+```
+
+La primera visita requiere que el servidor esté en marcha. En `localhost`, la
+página y sus recursos se guardan en la caché del navegador para volver a abrir
+la interfaz sin conexión.
+
+### Usar dos dispositivos en la misma red
+
+Inicia el servidor escuchando en las interfaces de red del equipo anfitrión:
+
+```bash
+python3 -m bitacora.servidor --db servidor.sqlite --host 0.0.0.0
+```
+
+El servidor mostrará la dirección que debes abrir desde el navegador del otro
+dispositivo, por ejemplo `http://192.168.1.20:8000`. Abre esa misma dirección
+en ambos dispositivos para que sincronice con la misma instancia del servidor.
+Si el cortafuegos del equipo anfitrión lo solicita, permite el acceso al puerto
+8000 en la red privada.
+
+El modo de red local no ofrece autenticación ni cifrado TLS: úsalo solo en una
+red de confianza y con datos de prueba. En una dirección `http://` de la red,
+los navegadores restringen el service worker; IndexedDB conserva las ediciones
+locales, pero para volver a abrir la interfaz sin red se requiere `localhost`
+o una futura configuración HTTPS.
+
+Al ejecutar el servidor sin `--db`, la base se guarda en la carpeta de datos
+de Bitácora. En Windows es `%APPDATA%\es.localfirst.bitacora\servidor.sqlite`;
+esta ubicación permite que el cliente de escritorio y el servidor de terminal
+compartan el mismo archivo. Si se indica `--db`, se utiliza esa ruta en su
+lugar.
+
+## Cliente de escritorio (Tauri)
+
+El proyecto incluye un cliente Tauri para Windows que empaqueta la misma
+interfaz web y arranca el servidor Python incluido. El servidor escucha en el
+puerto `8000` de este equipo y guarda su base de datos en la carpeta de datos
+de Bitácora. Si ya hay un servidor Bitácora válido en ese puerto, la app se
+conecta a él y no inicia otro.
+
+```powershell
+# Instalar una vez, desde la raíz del repositorio
+python -m venv desktop/.venv
+.\desktop\.venv\Scripts\python.exe -m pip install -r .\desktop\requirements-build.txt
+cd desktop
+npm install
+npm run desktop:dev
+```
+
+El comando de desarrollo empaqueta el servidor como ejecutable auxiliar antes
+de abrir Tauri. Para crear el instalador MSI:
+
+```powershell
+npm run desktop:build
+```
+
+Para conectar el cliente de escritorio a un servidor de otro equipo, pulsa
+**Servidor** en la ventana e introduce su dirección, por ejemplo
+`http://192.168.1.20:8000`. En el equipo anfitrión, inicia el servidor en modo
+de red y no pases `--db` para usar la carpeta de datos de Bitácora. Si el
+anfitrión tiene abierta la app de escritorio, ciérrala primero para liberar el
+puerto `8000`:
+
+```powershell
+python -m bitacora.servidor --host 0.0.0.0
+```
+
+También puedes compartir el servidor que inicia la app de escritorio: abre
+**Servidor**, activa **Permitir acceso desde la red local** y usa una de las
+direcciones que muestra para conectar otros navegadores o clientes Tauri. La
+opción queda guardada para el siguiente inicio.
+
+El modo de red local no ofrece autenticación ni cifrado TLS; úsalo solo en una
+red de confianza y con datos de prueba. Si el servidor incluido no se puede
+iniciar, la ventana sigue permitiendo guardar incidencias localmente y muestra
+el estado sin conexión.

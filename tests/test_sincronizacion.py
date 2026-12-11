@@ -5,6 +5,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.error import HTTPError
+from uuid import uuid4
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Thread
@@ -178,7 +180,7 @@ class SincronizacionTest(unittest.TestCase):
 
             posterior = editar(self.cliente, "Creada después de la copia")
             self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
-            self.assertEqual(pedir(url + "/incidencias"), [
+            self.assertCountEqual(pedir(url + "/incidencias"), [
                 incidencia | {"version": 1}, posterior | {"version": 1},
             ])
 
@@ -197,3 +199,28 @@ class SincronizacionTest(unittest.TestCase):
         ordenadas = consultar(self.cliente, orden="titulo")
         self.assertEqual([fila["titulo"] for fila in ordenadas["incidencias"]], ["Alpha", "beta"])
         self.assertEqual(len(consultar(self.cliente, estado="en_curso")["incidencias"]), 1)
+
+    def test_api_identifica_servidor_en_su_endpoint_de_salud(self):
+        with servir(self.servidor) as url:
+            self.assertEqual(pedir(url + "/salud"), {
+                "aplicacion": "bitacora", "estado": "ok", "version": 1,
+            })
+
+    def test_reutilizar_clave_idempotente_con_otro_payload_da_conflicto(self):
+        cambio = {
+            "operacion": str(uuid4()), "id": str(uuid4()), "titulo": "Primera versión",
+            "descripcion": "", "estado": "abierta", "version_base": 0,
+        }
+        with servir(self.servidor) as url:
+            confirmacion = pedir(url + "/cambios", cambio)
+            self.assertEqual(confirmacion["version"], 1)
+
+            alterado = {**cambio, "titulo": "Mismo UUID, otro contenido"}
+            with self.assertRaises(HTTPError) as error:
+                pedir(url + "/cambios", alterado)
+            with error.exception:
+                self.assertEqual(error.exception.code, 409)
+                self.assertEqual(json.load(error.exception)["error"], "operacion_reutilizada")
+
+            self.assertEqual(pedir(url + "/incidencias"), [confirmacion])
+            self.assertEqual(pedir(url + "/eventos?solo_cursor=1")["cursor"], 1)

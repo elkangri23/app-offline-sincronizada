@@ -1,4 +1,4 @@
-const CACHE = "bitacora-shell-v49";
+const CACHE = "bitacora-shell-v59";
 const ARCHIVOS = [
   "/", "/app.js", "/styles.css", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png",

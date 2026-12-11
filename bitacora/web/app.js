@@ -94,6 +94,7 @@ const elementos = {
 };
 
 let db;
+let reiniciarCursorAlIniciar = false;
 let limiteIncidenciasVisibles = 50;
 let solicitudInstalacion = null;
 let canalActualizaciones = null;
@@ -129,6 +130,7 @@ function notificarPestanas(tipo) {
   }
 }
 let syncInProgress = false;
+let serverChangeInProgress = false;
 let editingId = null;
 let fusionActiva = null;
 let reintentosFallidos = 0;
@@ -264,6 +266,13 @@ function validarIncidenciaRespaldo(incidencia, contexto) {
   return incidencia;
 }
 
+function versionSiguiente(version) {
+  if (!Number.isSafeInteger(version) || version < 0 || version >= Number.MAX_SAFE_INTEGER) {
+    throw new Error("Esta incidencia alcanzó el límite de versiones que puede manejar el navegador.");
+  }
+  return version + 1;
+}
+
 function validarInstantaneaRemota(remotas) {
   if (!Array.isArray(remotas)) {
     throw new Error("El servidor devolvió una instantánea de incidencias inválida.");
@@ -282,6 +291,7 @@ function validarInstantaneaRemota(remotas) {
 function validarConfirmacionRemota(confirmacion, cambio) {
   if (!confirmacion || typeof confirmacion !== "object" || Array.isArray(confirmacion)
     || confirmacion.id !== cambio.id || !Number.isSafeInteger(cambio.version_base)
+    || cambio.version_base < 0 || cambio.version_base >= Number.MAX_SAFE_INTEGER
     || !Number.isSafeInteger(confirmacion.version)
     || confirmacion.version !== cambio.version_base + 1) {
     throw new Error("El servidor devolvió una confirmación de cambio inválida.");
@@ -350,9 +360,16 @@ function validarRespaldo(datos) {
   const pendientes = [];
   const ordenes = new Set();
   const operaciones = new Set();
+  const camposCambio = new Set([
+    "operacion", "id", "titulo", "descripcion", "estado", "version_base", "accion",
+  ]);
+  const camposRequeridos = ["operacion", "id", "titulo", "descripcion", "estado", "version_base"];
   for (const fila of datos.pendientes) {
     if (!fila || !Number.isSafeInteger(fila.orden) || fila.orden < 1
-      || ordenes.has(fila.orden) || !fila.cambio || typeof fila.cambio !== "object") {
+      || ordenes.has(fila.orden) || !fila.cambio || typeof fila.cambio !== "object"
+      || Array.isArray(fila.cambio)
+      || !camposRequeridos.every((campo) => Object.hasOwn(fila.cambio, campo))
+      || Object.keys(fila.cambio).some((campo) => !camposCambio.has(campo))) {
       throw new Error("El respaldo contiene una cola de cambios inválida.");
     }
     ordenes.add(fila.orden);
@@ -363,6 +380,7 @@ function validarRespaldo(datos) {
       || typeof cambio.descripcion !== "string" || cambio.descripcion.length > 4000
       || !Object.hasOwn(ESTADOS, cambio.estado)
       || !Number.isSafeInteger(cambio.version_base) || cambio.version_base < 0
+      || cambio.version_base >= Number.MAX_SAFE_INTEGER
       || (cambio.accion !== undefined && !["guardar", "eliminar"].includes(cambio.accion))
       || !ids.has(cambio.id)) {
       throw new Error("El respaldo contiene una operación inválida o sin incidencia local.");
@@ -376,12 +394,27 @@ function validarRespaldo(datos) {
           && (typeof conflicto.actual !== "object" || Array.isArray(conflicto.actual)))) {
         throw new Error("El respaldo contiene un conflicto inválido.");
       }
-      if (conflicto.actual) validarIncidenciaRespaldo(conflicto.actual, "Conflictos");
+      if (conflicto.actual) {
+        validarIncidenciaRespaldo(conflicto.actual, "Conflictos");
+        if (conflicto.actual.id !== cambio.id) {
+          throw new Error("El conflicto no corresponde a la incidencia de la operación.");
+        }
+      }
     }
     pendientes.push({ orden: fila.orden, cambio, conflicto });
   }
   pendientes.sort((a, b) => a.orden - b.orden);
-  return { incidencias: datos.incidencias, pendientes };
+  const eliminaciones = new Set(
+    pendientes.filter((fila) => fila.cambio.accion === "eliminar").map((fila) => fila.cambio.id),
+  );
+  if (datos.incidencias.some((incidencia) => incidencia.eliminando
+    && !eliminaciones.has(incidencia.id))) {
+    throw new Error("Una incidencia marcada para eliminar no tiene una operación pendiente.");
+  }
+  const incidencias = datos.incidencias.map((incidencia) => eliminaciones.has(incidencia.id)
+    ? { ...incidencia, eliminando: true }
+    : incidencia);
+  return { incidencias, pendientes };
 }
 
 async function importarRespaldo(archivo) {
@@ -535,7 +568,12 @@ function actualizarBusquedaEnUrl() {
 
 function normalizarBaseServidor(valor) {
   const direccion = valor || (window.__TAURI__ ? "http://127.0.0.1:8000" : location.origin);
-  const destino = new URL(direccion, location.origin);
+  let destino;
+  try {
+    destino = new URL(direccion, location.origin);
+  } catch {
+    return `invalido:${direccion}`;
+  }
   const host = destino.hostname.replace(/^\[|\]$/g, "");
   if (["localhost", "127.0.0.1"].includes(host)) {
     return `${destino.protocol}//127.0.0.1:${destino.port || (destino.protocol === "https:" ? "443" : "80")}`;
@@ -545,7 +583,12 @@ function normalizarBaseServidor(valor) {
 
 function esServidorLocalIntegrado(valor) {
   const direccion = valor || (window.__TAURI__ ? "http://127.0.0.1:8000" : location.origin);
-  const destino = new URL(direccion, location.origin);
+  let destino;
+  try {
+    destino = new URL(direccion, location.origin);
+  } catch {
+    return false;
+  }
   const host = destino.hostname.replace(/^\[|\]$/g, "");
   return destino.protocol === "http:" && ["localhost", "127.0.0.1"].includes(host)
     && destino.port === "8000";
@@ -726,13 +769,15 @@ function crearPanelConflicto(incidencia, conflicto) {
   const usarServidor = crear("button", "text-button", esEliminacion && !actual
     ? "Aceptar eliminación" : "Usar versión del servidor");
   usarServidor.type = "button";
-  usarServidor.addEventListener("click", () => resolverConflicto(incidencia.id, "servidor", conflicto));
+  usarServidor.addEventListener("click", () => resolverConflicto(incidencia.id, "servidor", conflicto)
+    .catch((error) => actualizarEstado("error", error.message || "No se pudo resolver el conflicto.")));
   acciones.append(usarServidor);
   if (actual || !esEliminacion) {
     const conservarLocal = crear("button", "text-button keep", esEliminacion
       ? "Mantener eliminación" : "Conservar mi versión");
     conservarLocal.type = "button";
-    conservarLocal.addEventListener("click", () => resolverConflicto(incidencia.id, "local", conflicto));
+    conservarLocal.addEventListener("click", () => resolverConflicto(incidencia.id, "local", conflicto)
+      .catch((error) => actualizarEstado("error", error.message || "No se pudo resolver el conflicto.")));
     acciones.append(conservarLocal);
   }
   if (!esEliminacion) {
@@ -764,7 +809,7 @@ async function eliminarIncidencia(incidencia) {
       descripcion: actual.descripcion, estado: actual.estado,
       version_base: actual.version || 0, accion: "eliminar",
     };
-    incidencias.put({ ...actual, eliminando: true, version: cambio.version_base + 1, actualizada: Date.now() });
+    incidencias.put({ ...actual, eliminando: true, version: versionSiguiente(cambio.version_base), actualizada: Date.now() });
     pendientes.add({ cambio, conflicto: null });
     await terminado;
     await dibujar(true);
@@ -946,41 +991,54 @@ async function guardarConfiguracionServidor(evento) {
     return;
   }
 
-  const servidorCambia = normalizarBaseServidor(API_BASE) !== normalizarBaseServidor(url);
-  if (servidorCambia && db) {
-    let pendientes;
-    try {
-      pendientes = await leerTodo("pendientes");
-    } catch (error) {
-      elementos.serverError.textContent = error.message || "No se pudo consultar la cola de cambios pendientes.";
-      elementos.serverError.hidden = false;
-      return;
-    }
-    if (pendientes.length && !window.confirm(
-      `Hay ${pendientes.length} operaciones pendientes. Si cambias de servidor, se intentarán enviar allí y podrían quedar en conflicto. ¿Continuar?`,
-    )) return;
-  }
-
   elementos.saveServerButton.disabled = true;
   try {
-    let preferenciaGuardada = true;
-    if (window.__TAURI__?.core?.invoke) {
-      API_BASE = await window.__TAURI__.core.invoke("set_backend_url", { url });
-    } else {
-      const mismaPagina = !url || url === location.origin;
-      preferenciaGuardada = mismaPagina
-        ? borrarPreferencia("bitacora-servidor")
-        : guardarPreferencia("bitacora-servidor", url);
-      API_BASE = mismaPagina ? "" : url;
-    }
-    if (servidorCambia) {
-      await reiniciarCursorServidor();
-      notificarPestanas("servidor-cambio");
-    }
+    const guardarServidor = async () => {
+      if (syncInProgress || serverChangeInProgress) {
+        throw new Error("Espera a que termine la sincronización o el cambio de servidor.");
+      }
+      serverChangeInProgress = true;
+      try {
+        const baseActual = window.__TAURI__?.core?.invoke
+          ? await window.__TAURI__.core.invoke("backend_url")
+          : (leerPreferencia("bitacora-servidor") || "").replace(/\/$/, "");
+        API_BASE = baseActual;
+        const servidorCambia = normalizarBaseServidor(baseActual) !== normalizarBaseServidor(url);
+        if (servidorCambia && db) {
+          const pendientes = await leerTodo("pendientes");
+          if (pendientes.length && !window.confirm(
+            `Hay ${pendientes.length} operaciones pendientes. Si cambias de servidor, se intentarán enviar allí y podrían quedar en conflicto. ¿Continuar?`,
+          )) return { cancelado: true };
+        }
+
+        let preferenciaGuardada = true;
+        if (window.__TAURI__?.core?.invoke) {
+          API_BASE = await window.__TAURI__.core.invoke("set_backend_url", { url });
+        } else {
+          const mismaPagina = !url || url === location.origin;
+          preferenciaGuardada = mismaPagina
+            ? borrarPreferencia("bitacora-servidor")
+            : guardarPreferencia("bitacora-servidor", url);
+          API_BASE = mismaPagina ? "" : url;
+        }
+        if (servidorCambia) {
+          if (db) await reiniciarCursorServidor();
+          else reiniciarCursorAlIniciar = true;
+          notificarPestanas("servidor-cambio");
+        }
+        return { cancelado: false, preferenciaGuardada };
+      } finally {
+        serverChangeInProgress = false;
+      }
+    };
+    const resultado = navigator.locks?.request
+      ? await navigator.locks.request(SYNC_LOCK_NAME, guardarServidor)
+      : await guardarServidor();
+    if (resultado.cancelado) return;
     elementos.serverDialog.close();
     await refrescarCompartirRed();
     await sincronizar();
-    if (!preferenciaGuardada) {
+    if (!resultado.preferenciaGuardada) {
       elementos.exportStatus.textContent = "El servidor queda seleccionado en esta sesión; el navegador no permitió guardar la preferencia.";
       elementos.exportStatus.hidden = false;
     }
@@ -1030,7 +1088,7 @@ async function guardarFormulario(evento) {
       titulo: cambio.titulo,
       descripcion: cambio.descripcion,
       estado: cambio.estado,
-      version: versionBase + 1,
+      version: versionSiguiente(versionBase),
       actualizada: Date.now(),
     };
     incidencias.put(nueva);
@@ -1058,7 +1116,6 @@ async function guardarFusion(titulo) {
   ]);
   if (!local) throw new Error("No encontramos la versión local que quieres combinar.");
   const relacionadas = cola.filter((fila) => fila.cambio.id === editingId);
-  for (const fila of relacionadas) pendientes.delete(fila.orden);
 
   const cambio = {
     operacion: crypto.randomUUID(),
@@ -1068,12 +1125,14 @@ async function guardarFusion(titulo) {
     estado: elementos.stateInput.value,
     version_base: conflicto.actual?.version || 0,
   };
+  const nuevaVersion = versionSiguiente(cambio.version_base);
+  for (const fila of relacionadas) pendientes.delete(fila.orden);
   incidencias.put({
     ...local,
     titulo: cambio.titulo,
     descripcion: cambio.descripcion,
     estado: cambio.estado,
-    version: cambio.version_base + 1,
+    version: nuevaVersion,
     actualizada: Date.now(),
     eliminando: false,
   });
@@ -1093,9 +1152,9 @@ async function resolverConflicto(id, opcion, conflicto) {
   const pendientes = tx.objectStore("pendientes");
   const [local, cola] = await Promise.all([solicitud(incidencias.get(id)), solicitud(pendientes.getAll())]);
   const relacionadas = cola.filter((fila) => fila.cambio.id === id).sort((a, b) => a.orden - b.orden);
-  for (const fila of relacionadas) pendientes.delete(fila.orden);
 
   if (opcion === "servidor") {
+    for (const fila of relacionadas) pendientes.delete(fila.orden);
     if (conflicto.actual) incidencias.put({ ...conflicto.actual, actualizada: Date.now() });
     else incidencias.delete(id);
   } else {
@@ -1103,18 +1162,22 @@ async function resolverConflicto(id, opcion, conflicto) {
     const version = remoto?.version || 0;
     const esEliminacion = local?.eliminando || relacionadas.some((fila) => fila.cambio.accion === "eliminar");
     if (esEliminacion && !remoto) {
+      for (const fila of relacionadas) pendientes.delete(fila.orden);
       incidencias.delete(id);
       await terminado;
       await dibujar(true);
       sincronizar();
       return;
     }
+    if (!local) throw new Error("No existe una versión local que se pueda conservar.");
     const cambio = {
       operacion: crypto.randomUUID(), id, titulo: local.titulo,
       descripcion: local.descripcion, estado: local.estado, version_base: version,
     };
     if (esEliminacion) cambio.accion = "eliminar";
-    incidencias.put({ ...local, eliminando: esEliminacion, version: version + 1, actualizada: Date.now() });
+    const nuevaVersion = versionSiguiente(version);
+    for (const fila of relacionadas) pendientes.delete(fila.orden);
+    incidencias.put({ ...local, eliminando: esEliminacion, version: nuevaVersion, actualizada: Date.now() });
     pendientes.add({ cambio, conflicto: null });
   }
 
@@ -1132,7 +1195,16 @@ async function pedirJson(url, opciones = {}) {
       ...opciones,
       signal: controlador.signal,
     });
-    const cuerpo = await respuesta.json();
+    let cuerpo;
+    try {
+      cuerpo = await respuesta.json();
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      throw crearErrorHttp(
+        respuesta,
+        `El servidor devolvió una respuesta JSON inválida (HTTP ${respuesta.status}).`,
+      );
+    }
     return { respuesta, cuerpo };
   } finally {
     window.clearTimeout(temporizador);
@@ -1202,6 +1274,16 @@ async function reiniciarCursorServidor() {
   meta.delete(LAST_SYNC_KEY);
   await terminado;
   await mostrarUltimoContacto();
+}
+
+async function actualizarServidorSeleccionado() {
+  const nuevoBase = window.__TAURI__?.core?.invoke
+    ? await window.__TAURI__.core.invoke("backend_url")
+    : (leerPreferencia("bitacora-servidor") || "").replace(/\/$/, "");
+  if (nuevoBase === API_BASE) return;
+  API_BASE = nuevoBase;
+  if (db) await reiniciarCursorServidor();
+  else reiniciarCursorAlIniciar = true;
 }
 
 async function mostrarUltimoContacto(marca = null) {
@@ -1387,7 +1469,7 @@ async function protegerAlmacenamiento() {
 }
 
 async function ejecutarSincronizacion() {
-  if (syncInProgress) return;
+  if (!db || syncInProgress || serverChangeInProgress) return;
   limpiarReintento();
   syncInProgress = true;
   elementos.syncButton.disabled = true;
@@ -1395,6 +1477,7 @@ async function ejecutarSincronizacion() {
   let reintentoAutomatico = false;
   let falloPermanente = false;
   try {
+    await actualizarServidorSeleccionado();
     let cursor = await leerCursor();
     if (cursor === null) cursor = await tomarInstantaneaBase();
     else cursor = await sincronizarEventos(cursor);
@@ -1603,18 +1686,7 @@ function procesarMensajePestanas(tipo) {
   if (tipo === "actualizar") {
     dibujar(false).catch(() => {});
   } else if (tipo === "servidor-cambio") {
-    const actualizarServidor = async () => {
-      if (window.__TAURI__?.core?.invoke) {
-        API_BASE = await window.__TAURI__.core.invoke("backend_url");
-      } else {
-        API_BASE = (leerPreferencia("bitacora-servidor") || "").replace(/\/$/, "");
-      }
-      await reiniciarCursorServidor();
-      sincronizarPorAccion();
-    };
-    actualizarServidor().catch((error) => {
-      actualizarEstado("offline", error.message || "No se pudo actualizar el servidor seleccionado.");
-    });
+    sincronizarPorAccion();
   }
 }
 
@@ -1641,6 +1713,10 @@ async function iniciar() {
     }
     elementos.searchInput.value = new URLSearchParams(location.search).get("buscar") || "";
     db = await abrirBaseDeDatos();
+    if (reiniciarCursorAlIniciar) {
+      await reiniciarCursorServidor();
+      reiniciarCursorAlIniciar = false;
+    }
     await mostrarUltimoContacto();
     let errorInicio = null;
     if (window.__TAURI__?.core?.invoke) {

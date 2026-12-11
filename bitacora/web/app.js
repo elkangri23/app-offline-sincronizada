@@ -144,7 +144,9 @@ function limpiarReintento(reiniciar = false) {
 
 function programarReintento() {
   if (!navigator.onLine || temporizadorReintento !== null) return;
-  const demora = Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6)));
+  const demoraBase = Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6)));
+  // Desincroniza los clientes que recuperan la red a la vez.
+  const demora = Math.min(60_000, Math.round(demoraBase * (0.8 + Math.random() * 0.4)));
   reintentosFallidos += 1;
   const segundos = Math.ceil(demora / 1_000);
   elementos.syncDetail.textContent = `Próximo intento automático en ${segundos} ${segundos === 1 ? "segundo" : "segundos"}. Tus cambios siguen guardados en este dispositivo.`;

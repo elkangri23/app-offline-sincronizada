@@ -329,7 +329,7 @@ el motivo del fallo junto al estado sin conexión.
 1. Arranca el servidor y abre la interfaz. Crea una incidencia y comprueba que se sincroniza.
 2. Detén el servidor, pero deja activa la conexión a Internet del equipo.
 3. Edita una incidencia. Quedará guardada en IndexedDB y la pantalla indicará que el servidor no está disponible.
-4. Mantén la pestaña abierta. La aplicación volverá a intentarlo con esperas crecientes de 1, 2, 4, 8 segundos y así sucesivamente hasta un máximo de 60 segundos. Al completar una sincronización, vuelve a empezar por 1 segundo.
+4. Mantén la pestaña abierta. La aplicación volverá a intentarlo con esperas crecientes alrededor de 1, 2, 4, 8 segundos y así sucesivamente, con una variación aleatoria del 20 % para repartir las peticiones de varios dispositivos. El máximo sigue siendo 60 segundos. Al completar una sincronización, vuelve a empezar por alrededor de 1 segundo.
 5. Inicia de nuevo el servidor. El siguiente intento automático enviará la edición pendiente. Comprueba que queda sincronizada y que el servidor mantiene una sola incidencia con la versión esperada.
 6. Repite el caso cerrando y abriendo la pestaña mientras el servidor está detenido. Al abrir la app se hace un intento inmediato y se conserva la cola local.
 

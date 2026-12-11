@@ -240,6 +240,8 @@ python3 -m bitacora.servidor --db servidor.sqlite
 La primera visita requiere que el servidor esté en marcha. En `localhost`, la
 página, los iconos de instalación y sus recursos se guardan en la caché del
 navegador para volver a abrir la interfaz sin conexión.
+Al actualizar esos recursos, se incrementa la versión de caché del service
+worker para que las instalaciones existentes reciban los archivos nuevos.
 En navegadores compatibles aparecerá **Instalar app**; en los demás se puede
 usar la opción de instalación propia del navegador.
 

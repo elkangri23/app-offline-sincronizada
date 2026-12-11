@@ -110,6 +110,8 @@
         <label for="server-url-input">Dirección del servidor</label>
         <input id="server-url-input" name="servidor" type="url" inputmode="url" placeholder="http://192.168.1.20:8000" autocomplete="url">
         <p class="settings-help">Deja el campo vacío para usar el servidor de esta página. En escritorio, el valor vacío usa el servidor local de Bitácora.</p>
+        <button class="button button-secondary" id="test-server-button" type="button">Probar conexión</button>
+        <p class="settings-help" id="server-test-status" role="status" aria-live="polite" hidden></p>
         <div class="lan-share-control" id="lan-share-control" hidden>
           <label class="lan-share-label" for="lan-share-input"><input id="lan-share-input" type="checkbox"> Permitir acceso desde la red local</label>
           <p class="settings-help">Al activarlo, otros equipos de tu red podrán abrir esta bitácora. No hay autenticación ni cifrado.</p>

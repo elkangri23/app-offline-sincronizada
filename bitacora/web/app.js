@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 25228)
+Total output lines: 2150
+
 function leerPreferencia(clave) {
   try {
     return localStorage.getItem(clave);
@@ -81,6 +84,8 @@ const elementos = {
   serverDialog: document.querySelector("#server-dialog"),
   serverForm: document.querySelector("#server-form"),
   serverUrlInput: document.querySelector("#server-url-input"),
+  testServerButton: document.querySelector("#test-server-button"),
+  serverTestStatus: document.querySelector("#server-test-status"),
   serverError: document.querySelector("#server-error"),
   saveServerButton: document.querySelector("#save-server-button"),
   lanShareControl: document.querySelector("#lan-share-control"),
@@ -817,6 +822,7 @@ async function abrirFusion(incidencia, conflicto) {
 function abrirConfiguracionServidor() {
   elementos.serverUrlInput.value = API_BASE;
   elementos.serverError.hidden = true;
+  elementos.serverTestStatus.hidden = true;
   elementos.serverDialog.showModal();
   elementos.serverUrlInput.focus();
   refrescarCompartirRed();
@@ -856,6 +862,55 @@ async function refrescarCompartirRed() {
   }
 }
 
+function normalizarUrlServidor(entrada) {
+  if (!entrada) return "";
+  let destino;
+  try {
+    destino = new URL(entrada);
+  } catch {
+    throw new Error("Introduce una dirección HTTP o HTTPS válida.");
+  }
+  if (!['http:', 'https:'].includes(destino.protocol)
+    || destino.username || destino.password || destino.search || destino.hash
+    || (destino.pathname !== "/" && destino.pathname !== "")) {
+    throw new Error("Introduce una dirección HTTP o HTTPS sin ruta adicional.");
+  }
+  return destino.origin;
+}
+
+async function probarConexionServidor() {
+  elementos.serverTestStatus.hidden = false;
+  elementos.serverTestStatus.textContent = "Comprobando conexión…";
+  elementos.testServerButton.disabled = true;
+  try {
+    let url;
+    try {
+      url = normalizarUrlServidor(elementos.serverUrlInput.value.trim());
+    } catch (error) {
+      elementos.serverTestStatus.textContent = error.message || "La dirección del servidor no es válida.";
+      return;
+    }
+    const tauri = Boolean(window.__TAURI__?.core?.invoke);
+    if (!tauri && url && url !== location.origin) {
+      elementos.serverTestStatus.textContent = "En el navegador, abre Bitácora desde la dirección del servidor que quieras comprobar.";
+      return;
+    }
+    const base = url || (tauri ? "http://127.0.0.1:8000" : location.origin);
+    const { respuesta, cuerpo } = await pedirJson(`${base}/salud`);
+    if (!respuesta.ok || cuerpo.aplicacion !== "bitacora" || cuerpo.estado !== "ok") {
+      elementos.serverTestStatus.textContent = respuesta.status === 404
+        ? "El servidor responde, pero no ofrece el endpoint de salud de Bitácora."
+        : `La dirección respondió, pero no se identificó un servidor de Bitácora (HTTP ${respuesta.status}).`;
+      return;
+    }
+    elementos.serverTestStatus.textContent = `Conexión correcta con Bitácora (API v${cuerpo.version}).`;
+  } catch {
+    elementos.serverTestStatus.textContent = "No se pudo contactar con Bitácora. Puedes guardar la dirección igualmente y sincronizar cuando esté disponible.";
+  } finally {
+    elementos.testServerButton.disabled = false;
+  }
+}
+
 async function cambiarCompartirRed() {
   const nuevoEstado = elementos.lanShareInput.checked;
   elementos.lanShareInput.disabled = true;
@@ -875,20 +930,12 @@ async function guardarConfiguracionServidor(evento) {
   evento.preventDefault();
   const entrada = elementos.serverUrlInput.value.trim();
   let url = "";
-  if (entrada) {
-    try {
-      const destino = new URL(entrada);
-      if (!['http:', 'https:'].includes(destino.protocol)
-        || destino.username || destino.password || destino.search || destino.hash
-        || (destino.pathname !== "/" && destino.pathname !== "")) {
-        throw new Error("Introduce una dirección HTTP o HTTPS sin ruta adicional.");
-      }
-      url = destino.origin;
-    } catch (error) {
-      elementos.serverError.textContent = error.message || "La dirección del servidor no es válida.";
-      elementos.serverError.hidden = false;
-      return;
-    }
+  try {
+    url = normalizarUrlServidor(entrada);
+  } catch (error) {
+    elementos.serverError.textContent = error.message || "La dirección del servidor no es válida.";
+    elementos.serverError.hidden = false;
+    return;
   }
   if (!window.__TAURI__?.core?.invoke && url && url !== location.origin) {
     elementos.serverError.textContent = "En el navegador, abre Bitácora desde la dirección del servidor que quieras usar.";
@@ -1179,27 +1226,7 @@ async function guardarUltimoContacto() {
 
 async function tomarInstantaneaBase() {
   const { respuesta: respuestaCursor, cuerpo: estado } = await pedirJson(`${API_BASE}/eventos?solo_cursor=1`);
-  if (respuestaCursor.status === 404) return null;
-  if (!respuestaCursor.ok) {
-    throw crearErrorHttp(respuestaCursor, estado?.error || "No se pudo leer el cursor de sincronización.");
-  }
-  if (!estado || !Number.isSafeInteger(estado.cursor) || estado.cursor < 0) {
-    throw new Error("El servidor devolvió un cursor de sincronización inválido.");
-  }
-  const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
-  if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
-  await guardarInstantanea(cuerpo);
-  await guardarCursor(estado.cursor);
-  return estado.cursor;
-}
-
-async function guardarEventos(eventos, cursor) {
-  const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
-  const terminado = transaccionTerminada(tx);
-  const incidencias = tx.objectStore("incidencias");
-  const pendientes = tx.objectStore("pendientes");
-  const meta = tx.objectStore("meta");
-  const cola = await solicitud(pendientes.getAll());
+  if (respuestaCursor.status === 404) ret…228 tokens truncated…nst cola = await solicitud(pendientes.getAll());
   const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
   for (const evento of eventos) {
     if (idsConCambios.has(evento.id)) continue;
@@ -1548,6 +1575,10 @@ document.querySelector("#clear-filters").addEventListener("click", () => {
   elementos.searchInput.focus();
 });
 document.querySelector("#server-settings-button").addEventListener("click", abrirConfiguracionServidor);
+elementos.testServerButton.addEventListener("click", probarConexionServidor);
+elementos.serverUrlInput.addEventListener("input", () => {
+  elementos.serverTestStatus.hidden = true;
+});
 elementos.storagePersistButton.addEventListener("click", protegerAlmacenamiento);
 document.querySelector("#close-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => elementos.dialog.close());

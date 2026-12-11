@@ -214,6 +214,10 @@ protección, exporta copias con regularidad.
 La cola restaurada se reanuda contra el servidor que esté seleccionado. El
 formato también se comparte con los comandos de copia del cliente de terminal.
 La web también acepta copias CLI creadas con la versión anterior del formato.
+En la configuración del servidor, **Probar conexión** consulta el endpoint de
+salud para confirmar que la dirección corresponde a una instancia de Bitácora.
+La comprobación es opcional: se puede guardar una dirección aunque el servidor
+esté temporalmente offline y sincronizar más tarde.
 
 Si dos dispositivos editan la misma incidencia a partir de versiones distintas,
 la interfaz conserva los cambios locales y muestra una opción para elegir la

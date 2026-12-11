@@ -191,8 +191,11 @@ function solicitud(req) {
 function transaccionTerminada(tx) {
   return new Promise((resolve, reject) => {
     tx.oncomplete = resolve;
-    tx.onabort = () => reject(tx.error || new Error("No se pudo guardar en este dispositivo."));
-    tx.onerror = () => reject(tx.error || new Error("No se pudo guardar en este dispositivo."));
+    const errorDeTransaccion = () => tx.error?.name === "QuotaExceededError"
+      ? new Error("El navegador se ha quedado sin espacio para guardar. Exporta una copia de Bitácora y libera espacio antes de volver a intentarlo.")
+      : tx.error || new Error("No se pudo guardar en este dispositivo.");
+    tx.onabort = () => reject(errorDeTransaccion());
+    tx.onerror = () => reject(errorDeTransaccion());
   });
 }
 

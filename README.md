@@ -207,6 +207,8 @@ campos precargados y crea un ID independiente al guardar.
 **Exportar copia** descarga un JSON con las incidencias, los cambios pendientes
 y los conflictos guardados en este dispositivo; se puede generar sin conexión.
 **Restaurar copia** valida ese JSON y reemplaza el estado local tras confirmarlo.
+Si el navegador rechaza una escritura porque se ha agotado la cuota, la web
+indica que exportes una copia y liberes espacio antes de volver a intentarlo.
 El pie de página indica si el navegador puede limpiar el almacenamiento local;
 cuando es compatible, **Proteger datos locales** solicita que lo conserve al
 liberar espacio y muestra una estimación del uso del sitio. Si no concede esa

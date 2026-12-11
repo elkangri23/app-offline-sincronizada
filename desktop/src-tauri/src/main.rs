@@ -16,13 +16,18 @@ use tauri_plugin_shell::{process::CommandChild, ShellExt};
 struct BackendState {
     configuracion: Mutex<()>,
     url: Mutex<String>,
-    proceso: Mutex<Option<CommandChild>>,
+    procesos: Mutex<Vec<CommandChild>>,
     compartir: Mutex<bool>,
     direcciones_lan: Mutex<Vec<String>>,
     error_inicio: Mutex<Option<String>>,
     datos: PathBuf,
     archivo_configuracion: PathBuf,
     archivo_compartir: PathBuf,
+}
+
+struct ErrorInicioServidor {
+    mensaje: String,
+    proceso: Option<CommandChild>,
 }
 
 #[tauri::command]
@@ -91,9 +96,9 @@ fn validar_autoridad(autoridad: &str) -> Result<(), String> {
         let puerto = partes.next();
         if partes.next().is_some()
             || host.is_empty()
-            || !host.chars().all(|caracter| {
-                caracter.is_ascii_alphanumeric() || matches!(caracter, '.' | '-')
-            })
+            || !host
+                .chars()
+                .all(|caracter| caracter.is_ascii_alphanumeric() || matches!(caracter, '.' | '-'))
         {
             return Err(error.into());
         }
@@ -123,29 +128,43 @@ fn consultar_servidor_local(ruta: &str) -> Option<(u16, String)> {
     };
     let _ = conexion.set_read_timeout(Some(Duration::from_millis(300)));
     if conexion
-        .write_all(format!("GET {ruta} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes())
+        .write_all(
+            format!("GET {ruta} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .as_bytes(),
+        )
         .is_err()
     {
         return None;
     }
     let mut respuesta = Vec::new();
-    if conexion.take(64 * 1024).read_to_end(&mut respuesta).is_err() {
+    if conexion
+        .take(64 * 1024)
+        .read_to_end(&mut respuesta)
+        .is_err()
+    {
         return None;
     }
     let respuesta = String::from_utf8_lossy(&respuesta);
     let (cabeceras, cuerpo) = respuesta.split_once("\r\n\r\n")?;
-    let codigo = cabeceras.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
+    let codigo = cabeceras
+        .lines()
+        .next()?
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()?;
     Some((codigo, cuerpo.to_string()))
 }
 
 fn servicio_disponible() -> bool {
     match consultar_servidor_local("/salud") {
-        Some((200, cuerpo)) => serde_json::from_str::<serde_json::Value>(&cuerpo)
-            .is_ok_and(|salud| {
+        Some((200, cuerpo)) => {
+            serde_json::from_str::<serde_json::Value>(&cuerpo).is_ok_and(|salud| {
                 salud.get("aplicacion").and_then(serde_json::Value::as_str) == Some("bitacora")
                     && salud.get("estado").and_then(serde_json::Value::as_str) == Some("ok")
                     && salud.get("version").and_then(serde_json::Value::as_u64) == Some(1)
-            }),
+            })
+        }
         Some((404, _)) => {
             let Some((200, cuerpo)) = consultar_servidor_local("/incidencias") else {
                 return false;
@@ -194,6 +213,18 @@ fn primer_objeto_array(cuerpo: &str) -> Option<&str> {
     None
 }
 
+fn uuid_canonico(valor: &str) -> bool {
+    let bytes = valor.as_bytes();
+    bytes.len() == 36
+        && bytes.iter().enumerate().all(|(indice, byte)| {
+            if matches!(indice, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit() || matches!(*byte, b'a'..=b'f')
+            }
+        })
+}
+
 fn incidencias_legacy_compatibles(cuerpo: &str) -> bool {
     let Some(contenido) = cuerpo.trim().strip_prefix('[') else {
         return false;
@@ -205,11 +236,20 @@ fn incidencias_legacy_compatibles(cuerpo: &str) -> bool {
         return false;
     };
     serde_json::from_str::<serde_json::Value>(primera).is_ok_and(|incidencia| {
-        incidencia.get("id").and_then(serde_json::Value::as_str).is_some()
-            && incidencia.get("titulo").and_then(serde_json::Value::as_str).is_some()
-            && incidencia.get("descripcion").and_then(serde_json::Value::as_str).is_some()
-            && incidencia.get("estado").and_then(serde_json::Value::as_str).is_some()
-            && incidencia.get("version").and_then(serde_json::Value::as_u64).is_some()
+        let id = incidencia.get("id").and_then(serde_json::Value::as_str);
+        let titulo = incidencia.get("titulo").and_then(serde_json::Value::as_str);
+        let descripcion = incidencia
+            .get("descripcion")
+            .and_then(serde_json::Value::as_str);
+        let estado = incidencia.get("estado").and_then(serde_json::Value::as_str);
+        id.is_some_and(uuid_canonico)
+            && titulo.is_some_and(|valor| !valor.trim().is_empty() && valor.chars().count() <= 160)
+            && descripcion.is_some_and(|valor| valor.chars().count() <= 4000)
+            && matches!(estado, Some("abierta" | "en_curso" | "cerrada"))
+            && incidencia
+                .get("version")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|version| version > 0)
     })
 }
 
@@ -241,7 +281,7 @@ fn iniciar_servidor(
     app: &AppHandle,
     datos: &Path,
     host: &str,
-) -> Result<(String, Option<CommandChild>, Vec<String>), String> {
+) -> Result<(String, Option<CommandChild>, Vec<String>), ErrorInicioServidor> {
     let url = "http://127.0.0.1:8000".to_string();
     let archivo_puerto = datos.join("puerto-servidor.txt");
     let _ = fs::remove_file(&archivo_puerto);
@@ -249,8 +289,11 @@ fn iniciar_servidor(
     let comando = app
         .shell()
         .sidecar("binaries/bitacora-server")
-        .map_err(|error| error.to_string())?;
-    let (mut eventos, proceso) = comando
+        .map_err(|error| ErrorInicioServidor {
+            mensaje: error.to_string(),
+            proceso: None,
+        })?;
+    let (mut eventos, mut proceso) = comando
         .arg("--db")
         .arg(base_datos.to_string_lossy().to_string())
         .arg("--host")
@@ -260,13 +303,29 @@ fn iniciar_servidor(
         .arg("--puerto-archivo")
         .arg(archivo_puerto.to_string_lossy().to_string())
         .spawn()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| ErrorInicioServidor {
+            mensaje: error.to_string(),
+            proceso: None,
+        })?;
+
+    tauri::async_runtime::spawn(async move { while eventos.recv().await.is_some() {} });
 
     let Some(direcciones_lan) = esperar_puerto(&archivo_puerto) else {
-        let _ = proceso.kill();
-        return Err("El servidor local no pudo iniciar en el puerto 8000.".into());
+        let error_limpieza = detener_servidor_local(&mut proceso).err();
+        let conservar_proceso = error_limpieza.is_some();
+        let mensaje = error_limpieza.map_or_else(
+            || "El servidor local no pudo iniciar en el puerto 8000.".to_string(),
+            |error| {
+                format!(
+                    "El servidor local no pudo iniciar en el puerto 8000 y no se pudo detener correctamente: {error}"
+                )
+            },
+        );
+        return Err(ErrorInicioServidor {
+            mensaje,
+            proceso: conservar_proceso.then_some(proceso),
+        });
     };
-    tauri::async_runtime::spawn(async move { while eventos.recv().await.is_some() {} });
     Ok((url, Some(proceso), direcciones_lan))
 }
 
@@ -284,12 +343,109 @@ fn esperar_puerto_libre() -> bool {
     false
 }
 
+fn detener_servidor_local(proceso: &mut CommandChild) -> Result<(), String> {
+    let error_detencion = proceso.kill().err();
+    if esperar_puerto_libre() {
+        return Ok(());
+    }
+    Err(error_detencion.map_or_else(
+        || "El proceso no liberó el puerto 8000 después de detenerse.".to_string(),
+        |error| format!("No se pudo detener el proceso: {error}"),
+    ))
+}
+
+fn detener_procesos(procesos: &mut [CommandChild]) -> Option<String> {
+    let errores = procesos
+        .iter_mut()
+        .filter_map(|proceso| proceso.kill().err().map(|error| error.to_string()))
+        .collect::<Vec<_>>();
+    (!errores.is_empty()).then(|| errores.join("; "))
+}
+
 fn estado_compartir(compartir: bool, direcciones: &[String]) -> String {
     format!(
         "{}\n{}",
         if compartir { "1" } else { "0" },
         direcciones.join("\n")
     )
+}
+
+fn desactivar_compartir_persistente(archivo: &Path) -> Result<(), std::io::Error> {
+    match fs::write(archivo, "0") {
+        Ok(()) => Ok(()),
+        Err(error) => match fs::remove_file(archivo) {
+            Ok(()) => Ok(()),
+            Err(error_borrar) if error_borrar.kind() == ErrorKind::NotFound => Ok(()),
+            Err(_) => Err(error),
+        },
+    }
+}
+
+fn persistir_estado_compartir(archivo: &Path, activo: bool) -> Result<(), std::io::Error> {
+    if activo {
+        fs::write(archivo, "1")
+    } else {
+        desactivar_compartir_persistente(archivo)
+    }
+}
+
+fn leer_archivo_opcional(archivo: &Path) -> Result<Option<Vec<u8>>, std::io::Error> {
+    match fs::read(archivo) {
+        Ok(contenido) => Ok(Some(contenido)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn restaurar_archivo(archivo: &Path, contenido: Option<&[u8]>) -> Result<(), std::io::Error> {
+    match contenido {
+        Some(contenido) => fs::write(archivo, contenido),
+        None => match fs::remove_file(archivo) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    }
+}
+
+fn restaurar_configuracion_servidor(
+    archivo_configuracion: &Path,
+    configuracion_anterior: Option<&[u8]>,
+    archivo_compartir: &Path,
+    compartir_anterior: Option<&[u8]>,
+) -> Vec<String> {
+    [
+        restaurar_archivo(archivo_configuracion, configuracion_anterior).err(),
+        restaurar_archivo(archivo_compartir, compartir_anterior).err(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|error| error.to_string())
+    .collect()
+}
+
+fn actualizar_estado_red(
+    backend: &BackendState,
+    compartir: bool,
+    direcciones: Vec<String>,
+    url: String,
+) -> Result<(), String> {
+    let mut compartir_actual = backend
+        .compartir
+        .lock()
+        .map_err(|_| "No se pudo actualizar el estado de red.".to_string())?;
+    let mut direcciones_actuales = backend
+        .direcciones_lan
+        .lock()
+        .map_err(|_| "No se pudo actualizar el estado de red.".to_string())?;
+    let mut url_actual = backend
+        .url
+        .lock()
+        .map_err(|_| "No se pudo actualizar el servidor.".to_string())?;
+    *compartir_actual = compartir;
+    *direcciones_actuales = direcciones;
+    *url_actual = url;
+    Ok(())
 }
 
 #[tauri::command]
@@ -302,12 +458,12 @@ fn backend_lan_status(backend: State<'_, BackendState>) -> Result<String, String
         .compartir
         .lock()
         .map(|valor| *valor)
-        .unwrap_or(false);
+        .map_err(|_| "No se pudo leer el estado de red.".to_string())?;
     let direcciones = backend
         .direcciones_lan
         .lock()
         .map(|valor| valor.clone())
-        .unwrap_or_default();
+        .map_err(|_| "No se pudo leer el estado de red.".to_string())?;
     Ok(estado_compartir(compartir, &direcciones))
 }
 
@@ -340,50 +496,69 @@ fn set_lan_sharing(
             .map_err(|_| "No se pudo leer el estado de red.".to_string())?;
         return Ok(estado_compartir(enabled, &direcciones));
     }
+    let estado_anterior = *actual;
     drop(actual);
 
     let mut procesos = backend
-        .proceso
+        .procesos
         .lock()
         .map_err(|_| "No se pudo reiniciar el servidor.".to_string())?;
-    let Some(proceso) = procesos.take() else {
+    if procesos.is_empty() {
         return Err("Cierra el servidor externo antes de cambiar su acceso de red.".into());
-    };
-    let persistencia = if enabled {
-        fs::write(&backend.archivo_compartir, "1")
-    } else if backend.archivo_compartir.exists() {
-        fs::remove_file(&backend.archivo_compartir)
-    } else {
-        Ok(())
-    };
-    if let Err(error) = persistencia {
-        *procesos = Some(proceso);
+    }
+    if let Err(error) = persistir_estado_compartir(&backend.archivo_compartir, enabled) {
         return Err(error.to_string());
     }
-    drop(procesos);
-    let _ = proceso.kill();
+
+    let error_detencion = detener_procesos(procesos.as_mut_slice());
     if !esperar_puerto_libre() {
-        *backend.compartir.lock().unwrap() = false;
-        backend.direcciones_lan.lock().unwrap().clear();
-        *backend.url.lock().unwrap() = "http://127.0.0.1:0".into();
-        return Err("No se pudo liberar el puerto 8000 para reiniciar el servidor.".into());
+        let detalle_detencion = error_detencion.unwrap_or_else(|| {
+            "el proceso no liberó el puerto 8000 tras la solicitud de cierre".to_string()
+        });
+        let error_persistencia =
+            persistir_estado_compartir(&backend.archivo_compartir, estado_anterior).err();
+        return Err(error_persistencia.map_or_else(
+            || format!("No se pudo detener el servidor para cambiar el acceso LAN: {detalle_detencion}"),
+            |persistencia| format!(
+                "No se pudo detener el servidor para cambiar el acceso LAN: {detalle_detencion}. Tampoco se pudo restaurar la preferencia anterior: {persistencia}"
+            ),
+        ));
     }
+    procesos.clear();
+    drop(procesos);
 
     let host = if enabled { "0.0.0.0" } else { "127.0.0.1" };
     let (url, proceso, direcciones) = match iniciar_servidor(&app, &backend.datos, host) {
         Ok(resultado) => resultado,
         Err(error) => {
-            *backend.compartir.lock().unwrap() = false;
-            backend.direcciones_lan.lock().unwrap().clear();
-            *backend.url.lock().unwrap() = "http://127.0.0.1:0".into();
-            return Err(error);
+            let error_persistencia =
+                desactivar_compartir_persistente(&backend.archivo_compartir).err();
+            if let Some(proceso) = error.proceso {
+                *backend
+                    .procesos
+                    .lock()
+                    .map_err(|_| "No se pudo guardar el proceso del servidor.".to_string())?
+                    .push(proceso);
+            }
+            actualizar_estado_red(&backend, false, Vec::new(), "http://127.0.0.1:0".into())?;
+            let mensaje = error_persistencia.map_or(error.mensaje.clone(), |persistencia| {
+                format!(
+                    "{} No se pudo guardar el acceso LAN como desactivado: {persistencia}",
+                    error.mensaje
+                )
+            });
+            return Err(mensaje);
         }
     };
 
-    *backend.proceso.lock().unwrap() = proceso;
-    *backend.compartir.lock().unwrap() = enabled;
-    *backend.direcciones_lan.lock().unwrap() = direcciones.clone();
-    *backend.url.lock().unwrap() = url;
+    if let Some(proceso) = proceso {
+        backend
+            .procesos
+            .lock()
+            .map_err(|_| "No se pudo guardar el proceso del servidor.".to_string())?
+            .push(proceso);
+    }
+    actualizar_estado_red(&backend, enabled, direcciones.clone(), url)?;
     Ok(estado_compartir(enabled, &direcciones))
 }
 
@@ -399,68 +574,138 @@ fn set_backend_url(
         .lock()
         .map_err(|_| "No se pudo actualizar la configuración del servidor.".to_string())?;
     if let Some(url) = seleccionada.filter(|url| !es_servidor_local(url)) {
-        let mut proceso_local = backend
-            .proceso
+        let mut procesos_locales = backend
+            .procesos
             .lock()
             .map_err(|_| "No se pudo actualizar el servidor.".to_string())?;
-        fs::write(&backend.archivo_configuracion, &url).map_err(|error| error.to_string())?;
-        if let Some(mut proceso) = proceso_local.take() {
-            let _ = proceso.kill();
-            let _ = esperar_puerto_libre();
+        let configuracion_anterior = leer_archivo_opcional(&backend.archivo_configuracion)
+            .map_err(|error| error.to_string())?;
+        let compartir_anterior =
+            leer_archivo_opcional(&backend.archivo_compartir).map_err(|error| error.to_string())?;
+        if let Err(error) = fs::write(&backend.archivo_configuracion, &url) {
+            let error_restauracion = restaurar_archivo(
+                &backend.archivo_configuracion,
+                configuracion_anterior.as_deref(),
+            )
+            .err();
+            return Err(error_restauracion.map_or_else(
+                || error.to_string(),
+                |restauracion| {
+                    format!(
+                        "{error}. No se pudo restaurar la configuración anterior: {restauracion}"
+                    )
+                },
+            ));
         }
-        drop(proceso_local);
-        let _ = fs::remove_file(&backend.archivo_compartir);
-        *backend
-            .compartir
-            .lock()
-            .map_err(|_| "No se pudo actualizar el estado de red.".to_string())? = false;
-        backend
-            .direcciones_lan
-            .lock()
-            .map_err(|_| "No se pudo actualizar el estado de red.".to_string())?
-            .clear();
-        *backend
-            .url
-            .lock()
-            .map_err(|_| "No se pudo actualizar el servidor.".to_string())? = url.clone();
+        if let Err(error) = persistir_estado_compartir(&backend.archivo_compartir, false) {
+            let errores_restauracion = restaurar_configuracion_servidor(
+                &backend.archivo_configuracion,
+                configuracion_anterior.as_deref(),
+                &backend.archivo_compartir,
+                compartir_anterior.as_deref(),
+            );
+            return Err(if errores_restauracion.is_empty() {
+                error.to_string()
+            } else {
+                format!(
+                    "{error}. Falló la restauración de la configuración: {}",
+                    errores_restauracion.join("; ")
+                )
+            });
+        }
+        if !procesos_locales.is_empty() {
+            let error_detencion = detener_procesos(procesos_locales.as_mut_slice());
+            if !esperar_puerto_libre() {
+                let detalle_detencion = error_detencion.unwrap_or_else(|| {
+                    "el proceso no liberó el puerto 8000 tras la solicitud de cierre".to_string()
+                });
+                let errores_restauracion = restaurar_configuracion_servidor(
+                    &backend.archivo_configuracion,
+                    configuracion_anterior.as_deref(),
+                    &backend.archivo_compartir,
+                    compartir_anterior.as_deref(),
+                );
+                return Err(if errores_restauracion.is_empty() {
+                    format!("No se pudo detener el servidor local: {detalle_detencion}")
+                } else {
+                    format!(
+                        "No se pudo detener el servidor local: {detalle_detencion}. Falló la restauración: {}",
+                        errores_restauracion.join("; ")
+                    )
+                });
+            }
+            procesos_locales.clear();
+        }
+        drop(procesos_locales);
+        actualizar_estado_red(&backend, false, Vec::new(), url.clone())?;
         return Ok(url);
     }
 
     let mut proceso = backend
-        .proceso
+        .procesos
         .lock()
         .map_err(|_| "No se pudo actualizar el servidor.".to_string())?;
-    let (url, mut nuevo_proceso, direcciones) = if servicio_disponible() {
+    let (url, mut nuevos_procesos, direcciones) = if servicio_disponible() {
         ("http://127.0.0.1:8000".into(), None, Vec::new())
     } else {
-        iniciar_servidor(&app, &backend.datos, "127.0.0.1")?
+        match iniciar_servidor(&app, &backend.datos, "127.0.0.1") {
+            Ok(resultado) => resultado,
+            Err(mut error) => {
+                if let Some(nuevo) = error.proceso.take() {
+                    proceso.push(nuevo);
+                }
+                return Err(error.mensaje);
+            }
+        }
     };
+    if proceso.is_empty() {
+        if let Err(error) = fs::write(&backend.archivo_compartir, "0") {
+            let error_limpieza = nuevos_procesos.take().and_then(|mut nuevo| {
+                detener_servidor_local(&mut nuevo).err().map(|error| {
+                    proceso.push(nuevo);
+                    error
+                })
+            });
+            return Err(error_limpieza.map_or_else(
+                || error.to_string(),
+                |limpieza| format!("{error}. No se pudo limpiar el servidor iniciado: {limpieza}"),
+            ));
+        }
+    }
     if backend.archivo_configuracion.exists() {
         if let Err(error) = fs::remove_file(&backend.archivo_configuracion) {
-            if let Some(mut nuevo) = nuevo_proceso.take() {
-                let _ = nuevo.kill();
-                let _ = esperar_puerto_libre();
-            }
-            return Err(error.to_string());
+            let error_limpieza = nuevos_procesos.take().and_then(|mut nuevo| {
+                detener_servidor_local(&mut nuevo).err().map(|error| {
+                    proceso.push(nuevo);
+                    error
+                })
+            });
+            return Err(error_limpieza.map_or_else(
+                || error.to_string(),
+                |limpieza| format!("{error}. No se pudo limpiar el servidor iniciado: {limpieza}"),
+            ));
         }
     }
-    if let Some(nuevo) = nuevo_proceso {
-        if let Some(anterior) = proceso.replace(nuevo) {
-            let _ = anterior.kill();
-        }
+    if let Some(nuevo) = nuevos_procesos {
+        proceso.push(nuevo);
     }
-    if proceso.is_none() {
-        *backend.compartir.lock().unwrap() = false;
-        backend.direcciones_lan.lock().unwrap().clear();
-        let _ = fs::remove_file(&backend.archivo_compartir);
+    let (compartir, direcciones) = if proceso.is_empty() {
+        (false, Vec::new())
     } else if !direcciones.is_empty() {
-        *backend.compartir.lock().unwrap() = true;
-        *backend.direcciones_lan.lock().unwrap() = direcciones;
-    }
-    *backend
-        .url
-        .lock()
-        .map_err(|_| "No se pudo actualizar el servidor.".to_string())? = url.clone();
+        (true, direcciones)
+    } else {
+        let compartir = *backend
+            .compartir
+            .lock()
+            .map_err(|_| "No se pudo actualizar el estado de red.".to_string())?;
+        let direcciones_actuales = backend
+            .direcciones_lan
+            .lock()
+            .map_err(|_| "No se pudo actualizar el estado de red.".to_string())?
+            .clone();
+        (compartir, direcciones_actuales)
+    };
+    actualizar_estado_red(&backend, compartir, direcciones, url.clone())?;
     Ok(url)
 }
 
@@ -480,9 +725,13 @@ fn main() {
                 .filter(|url| !es_servidor_local(url));
             let (url, proceso, compartir, direcciones_lan, error_inicio) = match remoto {
                 Some(url) => (url, None, false, Vec::new(), None),
-                None if servicio_disponible() => {
-                    ("http://127.0.0.1:8000".into(), None, false, Vec::new(), None)
-                }
+                None if servicio_disponible() => (
+                    "http://127.0.0.1:8000".into(),
+                    None,
+                    false,
+                    Vec::new(),
+                    None,
+                ),
                 None => {
                     let host = if solicitado_compartir {
                         "0.0.0.0"
@@ -490,15 +739,13 @@ fn main() {
                         "127.0.0.1"
                     };
                     match iniciar_servidor(app.handle(), &datos, host) {
-                        Ok((url, proceso, ips)) => {
-                            (url, proceso, solicitado_compartir, ips, None)
-                        }
+                        Ok((url, proceso, ips)) => (url, proceso, solicitado_compartir, ips, None),
                         Err(error) => (
                             "http://127.0.0.1:0".into(),
-                            None,
+                            error.proceso,
                             false,
                             Vec::new(),
-                            Some(error),
+                            Some(error.mensaje),
                         ),
                     }
                 }
@@ -506,7 +753,7 @@ fn main() {
             app.manage(BackendState {
                 configuracion: Mutex::new(()),
                 url: Mutex::new(url),
-                proceso: Mutex::new(proceso),
+                procesos: Mutex::new(proceso.into_iter().collect()),
                 compartir: Mutex::new(compartir),
                 direcciones_lan: Mutex::new(direcciones_lan),
                 error_inicio: Mutex::new(error_inicio),
@@ -529,8 +776,8 @@ fn main() {
     app.run(|app, evento| {
         if let RunEvent::Exit = evento {
             if let Some(backend) = app.try_state::<BackendState>() {
-                if let Ok(mut proceso) = backend.proceso.lock() {
-                    if let Some(hijo) = proceso.take() {
+                if let Ok(mut procesos) = backend.procesos.lock() {
+                    for mut hijo in procesos.drain(..) {
                         let _ = hijo.kill();
                     }
                 }

@@ -1,12 +1,14 @@
 import argparse
 import csv
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import json
 import os
 from pathlib import Path
 import sqlite3
 import tempfile
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -27,6 +29,8 @@ CREATE TABLE IF NOT EXISTS estado_sincronizacion (
 """
 ESTADOS_SINCRONIZACION = ("sincronizada", "pendiente", "conflicto", "eliminando")
 ETIQUETAS_ESTADO = {"abierta": "Abierta", "en_curso": "En curso", "cerrada": "Cerrada"}
+TIEMPO_ESPERA_HTTP = 10
+HTTP_REINTENTABLES = frozenset({408, 429, 500, 502, 503, 504})
 
 
 def editar(ruta, titulo, descripcion="", estado="abierta", incidencia_id=None):
@@ -78,7 +82,7 @@ def ordenar_incidencias(incidencias, orden):
 
 
 def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
-    with transaccion(ruta, ESQUEMA) as db:
+    with transaccion(ruta, ESQUEMA, solo_lectura=True) as db:
         incidencias = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
         pendientes = [
             {
@@ -123,7 +127,7 @@ def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
 
 
 def exportar_respaldo(ruta, destino):
-    with transaccion(ruta, ESQUEMA) as db:
+    with transaccion(ruta, ESQUEMA, solo_lectura=True) as db:
         respaldo = {
             "formato": "bitacora-respaldo",
             "version": 1,
@@ -461,11 +465,47 @@ def leer_respuesta_json(respuesta):
         raise ValueError(f"El servidor devolvió una respuesta JSON inválida{contexto}.") from error
 
 
+def espera_reintento_http(valor, intento):
+    espera_predeterminada = 0.25 * (2 ** intento)
+    try:
+        espera = float(valor)
+    except (TypeError, ValueError):
+        try:
+            fecha = parsedate_to_datetime(valor)
+            if fecha.tzinfo is None:
+                fecha = fecha.replace(tzinfo=timezone.utc)
+            espera = (fecha - datetime.now(timezone.utc)).total_seconds()
+        except (TypeError, ValueError, OverflowError):
+            espera = espera_predeterminada
+    return max(0.1, min(2, espera))
+
+
 def pedir(url, cambio=None):
     datos = json.dumps(cambio).encode() if cambio is not None else None
     solicitud = Request(url, datos, {"Content-Type": "application/json"})
-    with urlopen(solicitud, timeout=2) as respuesta:
-        return leer_respuesta_json(respuesta)
+    for intento in range(3):
+        try:
+            with urlopen(solicitud, timeout=TIEMPO_ESPERA_HTTP) as respuesta:
+                return leer_respuesta_json(respuesta)
+        except HTTPError as error:
+            if error.code not in HTTP_REINTENTABLES or intento == 2:
+                raise
+            espera = espera_reintento_http(error.headers.get("Retry-After"), intento)
+            error.close()
+            time.sleep(espera)
+        except (URLError, OSError, http.client.HTTPException):
+            if intento == 2:
+                raise
+            time.sleep(0.25 * (2 ** intento))
+
+
+def mensaje_error_http(codigo):
+    if codigo in HTTP_REINTENTABLES:
+        return (
+            f"No se pudo completar la sincronización (HTTP {codigo}); "
+            "los datos locales se conservan. Vuelve a intentarlo."
+        )
+    return f"error HTTP {codigo}"
 
 
 def normalizar_url_servidor(url):
@@ -578,12 +618,15 @@ def sincronizar_eventos(db, url, cursor):
             with error:
                 if error.code == 404:
                     return None
-                if error.code == 409 and not reiniciado:
+                if error.code == 409:
                     detalle = leer_respuesta_json(error)
                     if isinstance(detalle, dict) and detalle.get("error") == "cursor_fuera_de_rango":
-                        cursor = tomar_instantanea_base(db, url)
-                        if cursor is None:
+                        nuevo_cursor = tomar_instantanea_base(db, url)
+                        if nuevo_cursor is None:
                             return None
+                        if reiniciado:
+                            return nuevo_cursor
+                        cursor = nuevo_cursor
                         reiniciado = True
                         continue
                 raise
@@ -689,11 +732,11 @@ def sincronizar(ruta, url):
                             db.execute("UPDATE pendientes SET conflicto = ? WHERE orden = ?",
                                        (json.dumps(conflicto), fila["orden"]))
                             continue
-                        return f"error HTTP {error.code}"
+                        return mensaje_error_http(error.code)
                 db.execute("DELETE FROM pendientes WHERE orden = ?", (fila["orden"],))
     except HTTPError as error:
         with error:
-            return f"error HTTP {error.code}"
+            return mensaje_error_http(error.code)
     except (URLError, OSError, http.client.HTTPException):
         return "sin conexión"
 

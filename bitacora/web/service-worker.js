@@ -1,11 +1,16 @@
 // Incrementa esta versión cuando cambie alguno de los recursos de ARCHIVOS.
-const CACHE = "bitacora-shell-v63";
+const CACHE = "bitacora-shell-v69";
 const ARCHIVOS = [
   "/", "/app.js", "/styles.css", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png",
 ];
 const RUTAS_CACHEABLES = new Set(ARCHIVOS);
 const RUTAS_API = new Set(["/salud", "/incidencias", "/cambios", "/eventos"]);
+
+async function responderShellOffline() {
+  const cache = await caches.open(CACHE);
+  return (await cache.match("/")) || Response.error();
+}
 
 self.addEventListener("install", (evento) => {
   evento.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ARCHIVOS)));
@@ -14,12 +19,14 @@ self.addEventListener("install", (evento) => {
 
 self.addEventListener("activate", (evento) => {
   evento.waitUntil(
-    caches.keys().then((nombres) => Promise.all(
-      nombres.filter((nombre) => nombre.startsWith("bitacora-shell-") && nombre !== CACHE)
-        .map((nombre) => caches.delete(nombre)),
-    )),
+    Promise.all([
+      caches.keys().then((nombres) => Promise.all(
+        nombres.filter((nombre) => nombre.startsWith("bitacora-shell-") && nombre !== CACHE)
+          .map((nombre) => caches.delete(nombre)),
+      )),
+      self.clients.claim(),
+    ]),
   );
-  self.clients.claim();
 });
 
 self.addEventListener("fetch", (evento) => {
@@ -30,25 +37,25 @@ self.addEventListener("fetch", (evento) => {
     && (url.search || !RUTAS_CACHEABLES.has(url.pathname))) return;
 
   if (evento.request.mode === "navigate") {
-    evento.respondWith(fetch(evento.request).catch(async () => {
-      const cache = await caches.open(CACHE);
-      return (await cache.match("/")) || Response.error();
-    }));
+    evento.respondWith(fetch(evento.request).then((respuesta) =>
+      respuesta.status >= 500 ? responderShellOffline() : respuesta,
+    ).catch(responderShellOffline));
     return;
   }
 
-  evento.respondWith(caches.match(evento.request).then((guardado) => {
-    const red = fetch(evento.request).then(async (respuesta) => {
-      if (respuesta.ok) {
-        try {
-          const cache = await caches.open(CACHE);
-          await cache.put(evento.request, respuesta.clone());
-        } catch {
-          // Un fallo de caché no debe descartar una respuesta válida de la red.
+  evento.respondWith(caches.open(CACHE).then((cache) =>
+    cache.match(evento.request).then((guardado) => {
+      const red = fetch(evento.request).then(async (respuesta) => {
+        if (respuesta.ok) {
+          try {
+            await cache.put(evento.request, respuesta.clone());
+          } catch {
+            // Un fallo de caché no debe descartar una respuesta válida de la red.
+          }
         }
-      }
-      return respuesta;
-    }).catch(() => guardado || Response.error());
-    return guardado || red;
-  }));
+        return respuesta;
+      }).catch(() => guardado || Response.error());
+      return guardado || red;
+    }),
+  ));
 });

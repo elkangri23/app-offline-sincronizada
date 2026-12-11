@@ -54,7 +54,7 @@ def registrar_evento(db, incidencia_id, incidencia):
 def aplicar(ruta, cambio):
     validar_cambio(cambio)
     contenido = json.dumps(cambio, sort_keys=True)
-    with transaccion(ruta, ESQUEMA) as db:
+    with transaccion(ruta, ESQUEMA, timeout=1.0) as db:
         anterior = db.execute(
             "SELECT cambio, respuesta FROM operaciones WHERE id = ?", (cambio["operacion"],)
         ).fetchone()
@@ -106,17 +106,20 @@ class API(BaseHTTPRequestHandler):
         self.send_header("Vary", "Origin")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Expose-Headers", "Retry-After")
         if self.headers.get("Access-Control-Request-Private-Network") == "true":
             self.send_header("Access-Control-Allow-Private-Network", "true")
         return True
 
-    def responder(self, estado, contenido):
+    def responder(self, estado, contenido, cabeceras=None):
         datos = json.dumps(contenido).encode()
         self.send_response(estado)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(datos)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for nombre, valor in (cabeceras or {}).items():
+            self.send_header(nombre, valor)
         self.permitir_origen_tauri()
         self.end_headers()
         try:
@@ -126,6 +129,12 @@ class API(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def do_GET(self):
+        try:
+            self.procesar_get()
+        except sqlite3.Error as error:
+            self.responder_error_sqlite(error)
+
+    def procesar_get(self):
         partes = urlsplit(self.path)
         ruta = partes.path
         if ruta in ARCHIVOS_WEB:
@@ -148,7 +157,9 @@ class API(BaseHTTPRequestHandler):
         if ruta == "/eventos":
             parametros = parse_qs(partes.query)
             if parametros.get("solo_cursor") == ["1"]:
-                with transaccion(self.server.ruta, ESQUEMA) as db:
+                with transaccion(
+                    self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
+                ) as db:
                     cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
                 self.responder(200, {"cursor": cursor})
                 return
@@ -160,7 +171,9 @@ class API(BaseHTTPRequestHandler):
             except ValueError:
                 self.responder(400, {"error": "cursor_o_limite_invalido"})
                 return
-            with transaccion(self.server.ruta, ESQUEMA) as db:
+            with transaccion(
+                self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
+            ) as db:
                 cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
                 minimo = db.execute("SELECT MIN(cursor) FROM eventos").fetchone()[0]
                 if desde > cursor or (minimo is not None and desde < minimo - 1):
@@ -187,7 +200,9 @@ class API(BaseHTTPRequestHandler):
         if ruta != "/incidencias":
             self.responder(404, {"error": "ruta_desconocida"})
             return
-        with transaccion(self.server.ruta, ESQUEMA) as db:
+        with transaccion(
+            self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
+        ) as db:
             filas = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
         self.responder(200, filas)
 
@@ -202,7 +217,24 @@ class API(BaseHTTPRequestHandler):
             estado, contenido = aplicar(self.server.ruta, json.loads(self.rfile.read(longitud)))
         except ValueError as error:
             estado, contenido = 400, {"error": str(error)}
+        except sqlite3.Error as error:
+            self.responder_error_sqlite(error)
+            return
         self.responder(estado, contenido)
+
+    def responder_error_sqlite(self, error):
+        codigo = getattr(error, "sqlite_errorcode", None)
+        ocupada = (
+            isinstance(codigo, int)
+            and (codigo & 0xFF) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+        ) or any(palabra in str(error).lower() for palabra in ("locked", "busy"))
+        if not ocupada:
+            self.log_error("Error de SQLite al atender la solicitud: %s", error)
+        self.responder(
+            503 if ocupada else 500,
+            {"error": "base_ocupada" if ocupada else "error_base_datos"},
+            {"Retry-After": "1"} if ocupada else None,
+        )
 
     def do_OPTIONS(self):
         if urlsplit(self.path).path not in {"/salud", "/incidencias", "/cambios", "/eventos"}:

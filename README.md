@@ -77,6 +77,10 @@ python3 -m bitacora.cliente --db otro.sqlite listar
 Para sincronizar con otro servidor, usa `sincronizar --url
 https://servidor:8000`. La URL debe ser un origen HTTP o HTTPS, sin credenciales,
 ruta, consulta ni fragmento.
+La CLI reintenta hasta tres veces ante cortes de conexión o respuestas HTTP
+temporales; interpreta `Retry-After` tanto en segundos como en fecha HTTP y
+limita cada espera a dos segundos. Si no logra sincronizar, conserva la cola
+para la próxima ejecución.
 
 Para editar, repite `guardar` con `--id UUID` y los valores completos de la
 incidencia. Para eliminar una incidencia local y poner la operación en cola,
@@ -148,6 +152,7 @@ y columnas necesarias sean compatibles con Bitácora.
 
 - `GET /incidencias` devuelve una instantánea con `id`, `titulo`, `descripcion`, `estado` y `version`.
 - `GET /salud` identifica el servicio local con `aplicacion: "bitacora"`; el cliente de escritorio lo usa para evitar conectarse a otro proceso que ocupe el puerto 8000.
+- Si SQLite está bloqueado por otra operación, el servidor espera hasta un segundo y responde `503` con `Retry-After: 1`; los clientes conservan sus cambios y reintentan.
 - Los títulos admiten hasta 160 caracteres y las descripciones hasta 4 000; el servidor y la CLI aplican los mismos límites que el formulario web.
 - `GET /eventos?solo_cursor=1` devuelve el cursor actual. `GET /eventos?desde=N&limite=500` entrega cambios en orden, con el cursor siguiente y el indicador de última página. Los clientes hacen una instantánea al inicializar o si el cursor deja de ser válido; después aplican solo los eventos nuevos, incluidas las eliminaciones.
 - El servidor conserva los 10 000 eventos más recientes en SQLite. Si un cliente lleva tanto tiempo desconectado que su cursor ya no está en el historial, recibe una respuesta para tomar una nueva instantánea y continuar desde el cursor actual. Las claves de idempotencia se conservan en la tabla de operaciones para aceptar reintentos tardíos.
@@ -182,7 +187,9 @@ Si el servidor no responde, la app reintenta automáticamente cada vez más
 espaciado, hasta un minuto entre intentos. Los errores que requieren corregir
 un cambio pendiente se muestran para que no se repitan automáticamente.
 La tarjeta de sincronización muestra el tiempo programado hasta el siguiente
-reintento automático; volver a la pestaña o pulsar **Sincronizar ahora** lo adelanta.
+reintento automático. Volver a la pestaña adelanta el intervalo de espera local;
+si el servidor indica un plazo con `Retry-After`, se conserva en los reintentos
+automáticos. **Sincronizar ahora** permite hacer un intento manual antes de ese plazo.
 Al enviar una cola de cambios, la tarjeta también muestra su progreso.
 Al procesar una cola, la tarjeta de sincronización indica el cambio que está revisando.
 El pie de la página muestra cuándo fue el último contacto correcto con el
@@ -208,6 +215,8 @@ de sincronización, siguiendo los filtros activos. Los nombres de las copias JSO
 y CSV usan la fecha local del dispositivo.
 Cada tarjeta permite copiar un enlace que abre la bitácora con la incidencia
 buscada por su ID; la búsqueda se refleja en la dirección y se puede compartir.
+En conexiones HTTP de la red local, si el navegador restringe el acceso al
+portapapeles, muestra un cuadro para copiar el enlace manualmente.
 También se puede duplicar una incidencia: abre un formulario nuevo con sus
 campos precargados y crea un ID independiente al guardar.
 **Exportar copia** descarga un JSON con las incidencias, los cambios pendientes

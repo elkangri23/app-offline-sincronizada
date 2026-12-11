@@ -46,7 +46,7 @@
       <section class="sync-card" aria-label="Estado de sincronización">
         <div class="sync-copy">
           <span class="sync-icon" aria-hidden="true">↗</span>
-          <div><strong id="sync-title">Cambios guardados en este dispositivo</strong><p id="sync-detail">La sincronización se iniciará en cuanto el servidor esté disponible.</p><progress class="sync-progress" id="sync-progress" max="1" value="0" aria-label="Progreso de sincronización" hidden></progress></div>
+          <div><strong id="sync-title" role="status" aria-live="polite" aria-atomic="true">Cambios guardados en este dispositivo</strong><p id="sync-detail">La sincronización se iniciará en cuanto el servidor esté disponible.</p><progress class="sync-progress" id="sync-progress" max="1" value="0" aria-label="Progreso de sincronización" hidden></progress></div>
         </div>
         <button class="button button-secondary" id="sync-button" type="button">Sincronizar ahora</button>
       </section>
@@ -94,9 +94,9 @@
         <div class="dialog-heading"><div><p class="eyebrow">BITÁCORA</p><h2 id="dialog-title">Nueva incidencia</h2></div><button class="icon-button" id="close-dialog" type="button" aria-label="Cerrar">×</button></div>
         <div class="settings-help" id="merge-help" hidden></div>
         <label for="title-input">Título</label>
-        <input id="title-input" name="titulo" maxlength="160" required placeholder="¿Qué ha ocurrido?" autocomplete="off">
+        <input id="title-input" name="titulo" maxlength="320" required placeholder="¿Qué ha ocurrido?" autocomplete="off">
         <label for="description-input">Descripción <span class="optional">(opcional)</span></label>
-        <textarea id="description-input" name="descripcion" rows="4" maxlength="4000" placeholder="Añade contexto o próximos pasos…"></textarea>
+        <textarea id="description-input" name="descripcion" rows="4" maxlength="8000" placeholder="Añade contexto o próximos pasos…"></textarea>
         <label for="state-input">Estado</label>
         <select id="state-input" name="estado"><option value="abierta">Abierta</option><option value="en_curso">En curso</option><option value="cerrada">Cerrada</option></select>
         <p class="form-error" id="form-error" role="alert" hidden></p>

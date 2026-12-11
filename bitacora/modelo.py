@@ -1,3 +1,4 @@
+import re
 import sqlite3
 from contextlib import contextmanager
 from uuid import UUID
@@ -37,13 +38,34 @@ def validar_cambio(cambio):
     validar_incidencia(cambio["titulo"], cambio["descripcion"], cambio["estado"])
 
 
+def asegurar_esquema(db, esquema):
+    requeridas = {
+        nombre.casefold() for nombre in re.findall(
+            r"CREATE\s+TABLE\s+IF\s+NOT\s+EXISTS\s+([\w]+)",
+            esquema,
+            re.IGNORECASE,
+        )
+    }
+    existentes = {
+        fila[0].casefold() for fila in db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if not requeridas.issubset(existentes):
+        db.executescript(esquema)
+
+
 @contextmanager
-def transaccion(ruta, esquema):
-    db = sqlite3.connect(ruta)
+def transaccion(ruta, esquema, solo_lectura=False, timeout=5.0):
+    db = sqlite3.connect(ruta, timeout=timeout)
     db.row_factory = sqlite3.Row
     try:
-        db.executescript(esquema)
-        db.execute("BEGIN IMMEDIATE")
+        asegurar_esquema(db, esquema)
+        if solo_lectura:
+            db.execute("PRAGMA query_only = ON")
+            db.execute("BEGIN")
+        else:
+            db.execute("BEGIN IMMEDIATE")
         yield db
         db.commit()
     finally:

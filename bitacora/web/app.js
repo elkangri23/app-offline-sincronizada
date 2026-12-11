@@ -30,6 +30,7 @@ function borrarPreferencia(clave) {
 }
 
 const DB_NAME = "bitacora-local";
+const MAX_TIMEOUT_MS = 2_147_000_000;
 const DB_VERSION = 2;
 const CURSOR_KEY = "cursor-servidor";
 const LAST_SYNC_KEY = "ultimo-contacto";
@@ -135,6 +136,19 @@ let editingId = null;
 let fusionActiva = null;
 let reintentosFallidos = 0;
 let temporizadorReintento = null;
+let reintentoServidorHasta = 0;
+
+function crearUuid() {
+  if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hexadecimal = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [
+    hexadecimal.slice(0, 8), hexadecimal.slice(8, 12), hexadecimal.slice(12, 16),
+    hexadecimal.slice(16, 20), hexadecimal.slice(20),
+  ].join("-");
+}
 
 function limpiarReintento(reiniciar = false) {
   if (temporizadorReintento !== null) window.clearTimeout(temporizadorReintento);
@@ -142,28 +156,58 @@ function limpiarReintento(reiniciar = false) {
   if (reiniciar) reintentosFallidos = 0;
 }
 
-function programarReintento() {
+function programarReintento(esperaMinima = 0) {
   if (!navigator.onLine || temporizadorReintento !== null) return;
-  const demoraBase = Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6)));
+  const demoraBase = Math.max(
+    esperaMinima,
+    Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6))),
+  );
   // Desincroniza los clientes que recuperan la red a la vez.
-  const demora = Math.min(60_000, Math.round(demoraBase * (0.8 + Math.random() * 0.4)));
+  const demora = Math.min(
+    MAX_TIMEOUT_MS,
+    Math.max(esperaMinima, Math.round(demoraBase * (0.8 + Math.random() * 0.4))),
+  );
   reintentosFallidos += 1;
   const segundos = Math.ceil(demora / 1_000);
   elementos.syncDetail.textContent = `Próximo intento automático en ${segundos} ${segundos === 1 ? "segundo" : "segundos"}. Tus cambios siguen guardados en este dispositivo.`;
   temporizadorReintento = window.setTimeout(() => {
     temporizadorReintento = null;
-    sincronizar();
+    const esperaServidor = reintentoServidorHasta - Date.now();
+    if (esperaServidor > 0) {
+      programarReintento(esperaServidor);
+    } else {
+      sincronizar();
+    }
   }, demora);
 }
 
 function crearErrorHttp(respuesta, mensaje) {
   const error = new Error(mensaje);
   error.status = respuesta.status;
+  const retryAfter = respuesta.headers?.get?.("Retry-After");
+  if (retryAfter) {
+    const segundos = Number(retryAfter);
+    const fecha = Number.isFinite(segundos) ? null : Date.parse(retryAfter);
+    const demora = Number.isFinite(segundos) ? segundos * 1_000 : fecha - Date.now();
+    if (Number.isFinite(demora) && demora > 0) {
+      error.retryAfterMs = Math.min(MAX_TIMEOUT_MS, demora);
+    }
+  }
   return error;
 }
 
 function sincronizarPorAccion() {
   limpiarReintento(true);
+  reintentoServidorHasta = 0;
+  sincronizar();
+}
+
+function sincronizarAutomaticamente() {
+  const esperaServidor = reintentoServidorHasta - Date.now();
+  if (esperaServidor > 0) {
+    programarReintento(esperaServidor);
+    return;
+  }
   sincronizar();
 }
 
@@ -231,6 +275,21 @@ async function leerTodo(nombre) {
   return filas;
 }
 
+async function leerPendiente(orden) {
+  const tx = db.transaction("pendientes", "readonly");
+  const terminado = transaccionTerminada(tx);
+  const fila = await solicitud(tx.objectStore("pendientes").get(orden));
+  await terminado;
+  return fila;
+}
+
+function mismoCambio(primero, segundo) {
+  if (!primero || !segundo) return false;
+  return ["operacion", "id", "titulo", "descripcion", "estado", "version_base"]
+    .every((campo) => primero[campo] === segundo[campo])
+    && (primero.accion || "guardar") === (segundo.accion || "guardar");
+}
+
 async function leerEstadoLocal() {
   const tx = db.transaction(["incidencias", "pendientes"], "readonly");
   const terminado = transaccionTerminada(tx);
@@ -277,8 +336,10 @@ function validarIncidenciaRespaldo(incidencia, contexto) {
   const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   if (!incidencia || typeof incidencia !== "object" || Array.isArray(incidencia)
     || !uuid.test(incidencia.id || "")
-    || typeof incidencia.titulo !== "string" || !incidencia.titulo.trim() || incidencia.titulo.length > 160
-    || typeof incidencia.descripcion !== "string" || incidencia.descripcion.length > 4000
+    || typeof incidencia.titulo !== "string" || !incidencia.titulo.trim()
+    || Array.from(incidencia.titulo).length > 160
+    || typeof incidencia.descripcion !== "string"
+    || Array.from(incidencia.descripcion).length > 4000
     || !Object.hasOwn(ESTADOS, incidencia.estado)
     || !Number.isSafeInteger(incidencia.version) || incidencia.version < 0
     || (incidencia.actualizada !== undefined && !Number.isFinite(incidencia.actualizada))
@@ -398,8 +459,10 @@ function validarRespaldo(datos) {
     const cambio = fila.cambio;
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     if (!uuid.test(cambio.id || "") || !uuid.test(cambio.operacion || "")
-      || typeof cambio.titulo !== "string" || !cambio.titulo.trim() || cambio.titulo.length > 160
-      || typeof cambio.descripcion !== "string" || cambio.descripcion.length > 4000
+      || typeof cambio.titulo !== "string" || !cambio.titulo.trim()
+      || Array.from(cambio.titulo).length > 160
+      || typeof cambio.descripcion !== "string"
+      || Array.from(cambio.descripcion).length > 4000
       || !Object.hasOwn(ESTADOS, cambio.estado)
       || !Number.isSafeInteger(cambio.version_base) || cambio.version_base < 0
       || cambio.version_base >= Number.MAX_SAFE_INTEGER
@@ -834,7 +897,7 @@ async function eliminarIncidencia(incidencia) {
       throw new Error("Resuelve el conflicto antes de eliminar esta incidencia.");
     }
     const cambio = {
-      operacion: crypto.randomUUID(), id: actual.id, titulo: actual.titulo,
+      operacion: crearUuid(), id: actual.id, titulo: actual.titulo,
       descripcion: actual.descripcion, estado: actual.estado,
       version_base: actual.version || 0, accion: "eliminar",
     };
@@ -1082,10 +1145,23 @@ async function guardarConfiguracionServidor(evento) {
 async function guardarFormulario(evento) {
   evento.preventDefault();
   const titulo = elementos.titleInput.value.trim();
+  const descripcion = elementos.descriptionInput.value.trim();
   if (!titulo) {
     elementos.formError.textContent = "Escribe un título para la incidencia.";
     elementos.formError.hidden = false;
     elementos.titleInput.focus();
+    return;
+  }
+  if (Array.from(titulo).length > 160) {
+    elementos.formError.textContent = "El título no puede superar 160 caracteres.";
+    elementos.formError.hidden = false;
+    elementos.titleInput.focus();
+    return;
+  }
+  if (Array.from(descripcion).length > 4000) {
+    elementos.formError.textContent = "La descripción no puede superar 4 000 caracteres.";
+    elementos.formError.hidden = false;
+    elementos.descriptionInput.focus();
     return;
   }
 
@@ -1099,16 +1175,16 @@ async function guardarFormulario(evento) {
     const terminado = transaccionTerminada(tx);
     const incidencias = tx.objectStore("incidencias");
     const pendientes = tx.objectStore("pendientes");
-    const id = editingId || crypto.randomUUID();
+    const id = editingId || crearUuid();
     const actual = editingId ? await solicitud(incidencias.get(id)) : null;
     if (editingId && !actual) throw new Error("No encontramos esta incidencia en el dispositivo.");
 
     const versionBase = actual?.version || 0;
     const cambio = {
-      operacion: crypto.randomUUID(),
+      operacion: crearUuid(),
       id,
       titulo,
-      descripcion: elementos.descriptionInput.value.trim(),
+      descripcion,
       estado: elementos.stateInput.value,
       version_base: versionBase,
     };
@@ -1147,7 +1223,7 @@ async function guardarFusion(titulo) {
   const relacionadas = cola.filter((fila) => fila.cambio.id === editingId);
 
   const cambio = {
-    operacion: crypto.randomUUID(),
+    operacion: crearUuid(),
     id: editingId,
     titulo,
     descripcion: elementos.descriptionInput.value.trim(),
@@ -1200,7 +1276,7 @@ async function resolverConflicto(id, opcion, conflicto) {
     }
     if (!local) throw new Error("No existe una versión local que se pueda conservar.");
     const cambio = {
-      operacion: crypto.randomUUID(), id, titulo: local.titulo,
+      operacion: crearUuid(), id, titulo: local.titulo,
       descripcion: local.descripcion, estado: local.estado, version_base: version,
     };
     if (esEliminacion) cambio.accion = "eliminar";
@@ -1240,26 +1316,33 @@ async function pedirJson(url, opciones = {}) {
   }
 }
 
-async function guardarConfirmacion(confirmada, operacion) {
+async function guardarConfirmacion(confirmada, filaEnviada) {
   const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
   const pendientes = tx.objectStore("pendientes");
+  const pendienteActual = await solicitud(pendientes.get(filaEnviada.orden));
+  if (!pendienteActual || !mismoCambio(pendienteActual.cambio, filaEnviada.cambio)) {
+    await terminado;
+    return false;
+  }
   const actual = await solicitud(incidencias.get(confirmada.id));
-  pendientes.delete(operacion);
+  pendientes.delete(filaEnviada.orden);
   if (confirmada.eliminada) {
     incidencias.delete(confirmada.id);
     await terminado;
-    return;
+    return true;
   }
   const colaRestante = (await solicitud(pendientes.getAll()))
-    .filter((fila) => fila.cambio.id === confirmada.id && fila.cambio.operacion !== operacion);
+    .filter((fila) => fila.cambio.id === confirmada.id
+      && fila.cambio.operacion !== filaEnviada.cambio.operacion);
   if (colaRestante.length && actual) {
     incidencias.put({ ...actual, version: confirmada.version + colaRestante.length });
   } else {
     incidencias.put({ ...confirmada, actualizada: actual?.actualizada || Date.now() });
   }
   await terminado;
+  return true;
 }
 
 async function guardarInstantanea(remotas) {
@@ -1360,12 +1443,20 @@ async function sincronizarEventos(cursor) {
   while (true) {
     const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/eventos?desde=${desde}&limite=500`);
     if (respuesta.status === 404) return null;
-    if (respuesta.status === 409 && cuerpo?.error === "cursor_fuera_de_rango" && !reiniciado) {
-      const base = await tomarInstantaneaBase();
-      if (base === null) return null;
-      desde = base;
-      reiniciado = true;
-      continue;
+    if (respuesta.status === 409 && cuerpo?.error === "cursor_fuera_de_rango") {
+      if (!reiniciado) {
+        const base = await tomarInstantaneaBase();
+        if (base === null) return null;
+        desde = base;
+        reiniciado = true;
+        continue;
+      }
+      const error = crearErrorHttp(
+        { status: 503 },
+        "El historial cambió durante la recuperación. Se volverá a intentar automáticamente.",
+      );
+      error.recuperandoCursor = true;
+      throw error;
     }
     if (!respuesta.ok || !cuerpo || typeof cuerpo !== "object" || Array.isArray(cuerpo)
       || !Array.isArray(cuerpo.eventos)
@@ -1416,6 +1507,11 @@ function actualizarEstado(estado, detalle = "") {
     elementos.connectionLabel.textContent = "Sincronizando";
     elementos.syncTitle.textContent = "Sincronizando cambios…";
     elementos.syncDetail.textContent = detalle || "Tus incidencias siguen disponibles en este dispositivo.";
+  } else if (estado === "recovering") {
+    elementos.connection.classList.add("online");
+    elementos.connectionLabel.textContent = "Recuperando cambios";
+    elementos.syncTitle.textContent = "Recuperando cambios…";
+    elementos.syncDetail.textContent = detalle || "El historial cambió; volveremos a sincronizar automáticamente.";
   } else if (estado === "conflict") {
     elementos.connection.classList.add("online");
     elementos.connectionLabel.textContent = "Requiere atención";
@@ -1505,6 +1601,7 @@ async function ejecutarSincronizacion() {
   actualizarEstado("syncing");
   let reintentoAutomatico = false;
   let falloPermanente = false;
+  let esperaMinimaReintento = 0;
   try {
     await actualizarServidorSeleccionado();
     let cursor = await leerCursor();
@@ -1520,6 +1617,8 @@ async function ejecutarSincronizacion() {
     const bloqueadas = new Set();
     let hayConflicto = false;
     for (const [indice, fila] of cola.entries()) {
+      const pendienteActual = await leerPendiente(fila.orden);
+      if (!pendienteActual || !mismoCambio(pendienteActual.cambio, fila.cambio)) continue;
       actualizarEstado("syncing", `Revisando cambio ${indice + 1} de ${cola.length}…`);
       elementos.syncProgress.max = cola.length;
       elementos.syncProgress.value = indice + 1;
@@ -1543,15 +1642,17 @@ async function ejecutarSincronizacion() {
         const terminado = transaccionTerminada(tx);
         const almacen = tx.objectStore("pendientes");
         const actual = await solicitud(almacen.get(fila.orden));
-        if (actual) almacen.put({ ...actual, conflicto });
+        if (actual && mismoCambio(actual.cambio, fila.cambio)) {
+          almacen.put({ ...actual, conflicto });
+          bloqueadas.add(id);
+          hayConflicto = true;
+        }
         await terminado;
-        bloqueadas.add(id);
-        hayConflicto = true;
       } else if (!respuesta.ok) {
         throw crearErrorHttp(respuesta, cuerpo?.error || `El servidor respondió ${respuesta.status}.`);
       } else {
         validarConfirmacionRemota(cuerpo, fila.cambio);
-        await guardarConfirmacion(cuerpo, fila.orden);
+        await guardarConfirmacion(cuerpo, fila);
       }
     }
 
@@ -1565,13 +1666,20 @@ async function ejecutarSincronizacion() {
     hayConflicto = hayConflicto || restantes.some((fila) => fila.conflicto);
     await guardarUltimoContacto();
     reintentosFallidos = 0;
+    reintentoServidorHasta = 0;
     actualizarEstado(hayConflicto ? "conflict" : "online");
   } catch (error) {
     reintentoAutomatico = error instanceof TypeError || !Number.isInteger(error.status)
       || error.status === 408 || error.status === 429 || error.status >= 500;
     falloPermanente = !reintentoAutomatico;
-    actualizarEstado(falloPermanente ? "error" : "offline",
-      reintentoAutomatico ? "Se reintentará cuando el servidor esté disponible." : error.message);
+    esperaMinimaReintento = error.retryAfterMs || 0;
+    reintentoServidorHasta = esperaMinimaReintento
+      ? Date.now() + esperaMinimaReintento
+      : 0;
+    actualizarEstado(error.recuperandoCursor ? "recovering" : falloPermanente ? "error" : "offline",
+      error.recuperandoCursor
+        ? error.message
+        : reintentoAutomatico ? "Se reintentará cuando el servidor esté disponible." : error.message);
   } finally {
     syncInProgress = false;
     elementos.syncButton.disabled = false;
@@ -1580,7 +1688,7 @@ async function ejecutarSincronizacion() {
     const restantes = await leerTodo("pendientes");
     const hayConflicto = restantes.some((fila) => fila.conflicto);
     if (reintentoAutomatico && navigator.onLine) {
-      programarReintento();
+      programarReintento(esperaMinimaReintento);
     } else if (!falloPermanente && restantes.length && !hayConflicto) {
       reintentosFallidos = 0;
       programarReintento();
@@ -1702,14 +1810,14 @@ document.querySelector("#cancel-server-dialog").addEventListener("click", () => 
 elementos.form.addEventListener("submit", guardarFormulario);
 elementos.serverForm.addEventListener("submit", guardarConfiguracionServidor);
 elementos.lanShareInput.addEventListener("change", cambiarCompartirRed);
-window.addEventListener("online", sincronizarPorAccion);
+window.addEventListener("online", sincronizarAutomaticamente);
 window.addEventListener("offline", () => {
   limpiarReintento();
   actualizarEstado("offline");
 });
-window.addEventListener("focus", sincronizarPorAccion);
+window.addEventListener("focus", sincronizarAutomaticamente);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") sincronizarPorAccion();
+  if (document.visibilityState === "visible") sincronizarAutomaticamente();
 });
 function procesarMensajePestanas(tipo) {
   if (tipo === "actualizar") {

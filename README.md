@@ -203,7 +203,8 @@ Un resumen muestra los totales por estado; sus contadores aplican el filtro con
 un clic.
 Cuando no hay coincidencias, **Limpiar filtros** restablece todos los controles.
 **Exportar CSV** descarga las incidencias visibles con sus versiones y estado
-de sincronización, siguiendo los filtros activos.
+de sincronización, siguiendo los filtros activos. Los nombres de las copias JSON
+y CSV usan la fecha local del dispositivo.
 Cada tarjeta permite copiar un enlace que abre la bitácora con la incidencia
 buscada por su ID; la búsqueda se refleja en la dirección y se puede compartir.
 También se puede duplicar una incidencia: abre un formulario nuevo con sus

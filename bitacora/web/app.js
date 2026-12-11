@@ -238,7 +238,7 @@ async function exportarRespaldo() {
     const url = URL.createObjectURL(archivo);
     const enlace = document.createElement("a");
     enlace.href = url;
-    enlace.download = `bitacora-respaldo-${new Date().toISOString().slice(0, 10)}.json`;
+    enlace.download = `bitacora-respaldo-${fechaLocalDeArchivo()}.json`;
     document.body.append(enlace);
     enlace.click();
     enlace.remove();
@@ -568,6 +568,13 @@ function actualizarBusquedaEnUrl() {
   history.replaceState(null, "", url);
 }
 
+function fechaLocalDeArchivo(fecha = new Date()) {
+  const anio = fecha.getFullYear();
+  const mes = String(fecha.getMonth() + 1).padStart(2, "0");
+  const dia = String(fecha.getDate()).padStart(2, "0");
+  return `${anio}-${mes}-${dia}`;
+}
+
 function normalizarBaseServidor(valor) {
   const direccion = valor || (window.__TAURI__ ? "http://127.0.0.1:8000" : location.origin);
   let destino;
@@ -628,7 +635,7 @@ async function exportarCsv() {
     const url = URL.createObjectURL(archivo);
     const enlace = document.createElement("a");
     enlace.href = url;
-    enlace.download = `bitacora-incidencias-${new Date().toISOString().slice(0, 10)}.csv`;
+    enlace.download = `bitacora-incidencias-${fechaLocalDeArchivo()}.csv`;
     document.body.append(enlace);
     enlace.click();
     enlace.remove();

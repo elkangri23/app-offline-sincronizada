@@ -12,7 +12,7 @@ from threading import Thread
 from bitacora.cliente import (
     consultar, editar, eliminar, exportar_respaldo, pedir, restaurar_respaldo, sincronizar,
 )
-from bitacora.servidor import API, crear_servidor
+from bitacora.servidor import API, crear_respaldo, crear_servidor, restaurar_respaldo as restaurar_respaldo_servidor
 
 
 @contextmanager
@@ -162,3 +162,32 @@ class SincronizacionTest(unittest.TestCase):
                     "SELECT valor FROM estado_sincronizacion WHERE clave = 'cursor'"
                 ).fetchone()[0]
             self.assertEqual(cursor, "10002")
+
+    def test_respaldo_servidor_se_puede_restaurar_y_consultar(self):
+        copia = self.ruta / "copias" / "servidor.sqlite"
+        restaurado = self.ruta / "restaurado.sqlite"
+        with servir(self.servidor) as url:
+            incidencia = editar(self.cliente, "Persistida en servidor")
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+
+        resultado = crear_respaldo(self.servidor, copia)
+        self.assertEqual(resultado["integridad"], "ok")
+        self.assertGreater(resultado["bytes"], 0)
+        with self.assertRaises(ValueError):
+            crear_respaldo(self.servidor, copia)
+        self.assertTrue(restaurar_respaldo_servidor(copia, restaurado)["integridad"] == "ok")
+
+        with servir(restaurado) as url:
+            self.assertEqual(pedir(url + "/incidencias"), [incidencia | {"version": 1}])
+            self.assertEqual(pedir(url + "/eventos?solo_cursor=1")["cursor"], 1)
+
+    def test_busqueda_y_orden_usan_la_copia_local(self):
+        alpha = editar(self.cliente, "Alpha", "Cable del router", "abierta")
+        beta = editar(self.cliente, "beta", "Revisar pantalla", "en_curso")
+
+        filtradas = consultar(self.cliente, buscar="CABLE", sincronizacion="pendiente")
+        self.assertEqual(filtradas["incidencias"], [alpha])
+        self.assertEqual([fila["cambio"]["id"] for fila in filtradas["pendientes"]], [alpha["id"]])
+        ordenadas = consultar(self.cliente, orden="titulo")
+        self.assertEqual([fila["titulo"] for fila in ordenadas["incidencias"]], ["Alpha", "beta"])
+        self.assertEqual(len(consultar(self.cliente, estado="en_curso")["incidencias"]), 1)

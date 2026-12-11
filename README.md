@@ -310,3 +310,7 @@ el motivo del fallo junto al estado sin conexión.
 6. Repite el caso cerrando y abriendo la pestaña mientras el servidor está detenido. Al abrir la app se hace un intento inmediato y se conserva la cola local.
 
 El botón «Sincronizar» y los eventos de reconexión y regreso a la pestaña provocan un intento inmediato. Si el dispositivo se desconecta completamente, el temporizador se pausa y la reconexión vuelve a disparar la sincronización.
+Cada petición HTTP de la interfaz tiene un límite de espera de 10 segundos. Si
+la conexión queda bloqueada sin responder, se cancela la petición y se trata
+como un fallo temporal para que la cola local siga intacta y se programe otro
+intento.

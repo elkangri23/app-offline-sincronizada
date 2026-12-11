@@ -170,13 +170,19 @@ class SincronizacionTest(unittest.TestCase):
             incidencia = editar(self.cliente, "Persistida en servidor")
             self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
 
-        resultado = crear_respaldo(self.servidor, copia)
-        self.assertEqual(resultado["integridad"], "ok")
-        self.assertGreater(resultado["bytes"], 0)
-        with self.assertRaises(ValueError):
-            crear_respaldo(self.servidor, copia)
-        self.assertTrue(restaurar_respaldo_servidor(copia, restaurado)["integridad"] == "ok")
+            resultado = crear_respaldo(self.servidor, copia)
+            self.assertEqual(resultado["integridad"], "ok")
+            self.assertGreater(resultado["bytes"], 0)
+            with self.assertRaises(ValueError):
+                crear_respaldo(self.servidor, copia)
 
+            posterior = editar(self.cliente, "Creada después de la copia")
+            self.assertEqual(sincronizar(self.cliente, url), "sincronizado")
+            self.assertEqual(pedir(url + "/incidencias"), [
+                incidencia | {"version": 1}, posterior | {"version": 1},
+            ])
+
+        self.assertTrue(restaurar_respaldo_servidor(copia, restaurado)["integridad"] == "ok")
         with servir(restaurado) as url:
             self.assertEqual(pedir(url + "/incidencias"), [incidencia | {"version": 1}])
             self.assertEqual(pedir(url + "/eventos?solo_cursor=1")["cursor"], 1)

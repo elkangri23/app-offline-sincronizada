@@ -1,8 +1,9 @@
-const CACHE = "bitacora-shell-v26";
+const CACHE = "bitacora-shell-v49";
 const ARCHIVOS = [
   "/", "/app.js", "/styles.css", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png",
 ];
+const RUTAS_CACHEABLES = new Set(ARCHIVOS);
 const RUTAS_API = new Set(["/salud", "/incidencias", "/cambios", "/eventos"]);
 
 self.addEventListener("install", (evento) => {
@@ -24,6 +25,8 @@ self.addEventListener("fetch", (evento) => {
   const url = new URL(evento.request.url);
   if (evento.request.method !== "GET" || url.origin !== self.location.origin) return;
   if (RUTAS_API.has(url.pathname)) return;
+  if (evento.request.mode !== "navigate"
+    && (url.search || !RUTAS_CACHEABLES.has(url.pathname))) return;
 
   if (evento.request.mode === "navigate") {
     evento.respondWith(fetch(evento.request).catch(async () => {
@@ -34,10 +37,17 @@ self.addEventListener("fetch", (evento) => {
   }
 
   evento.respondWith(caches.match(evento.request).then((guardado) => {
-    const red = fetch(evento.request).then((respuesta) => {
-      if (respuesta.ok) caches.open(CACHE).then((cache) => cache.put(evento.request, respuesta.clone()));
+    const red = fetch(evento.request).then(async (respuesta) => {
+      if (respuesta.ok) {
+        try {
+          const cache = await caches.open(CACHE);
+          await cache.put(evento.request, respuesta.clone());
+        } catch {
+          // Un fallo de caché no debe descartar una respuesta válida de la red.
+        }
+      }
       return respuesta;
-    });
+    }).catch(() => guardado || Response.error());
     return guardado || red;
   }));
 });

@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -64,11 +65,14 @@ def clasificar_sincronizacion(incidencia, pendientes):
 def ordenar_incidencias(incidencias, orden):
     if orden == "titulo":
         return sorted(incidencias, key=lambda item: (item["titulo"].casefold(), item["id"]))
+    if orden == "titulo-desc":
+        por_id = sorted(incidencias, key=lambda item: item["id"])
+        return sorted(por_id, key=lambda item: item["titulo"].casefold(), reverse=True)
     if orden == "estado":
         return sorted(incidencias, key=lambda item: (
             ETIQUETAS_ESTADO[item["estado"]].casefold(), item["titulo"].casefold(), item["id"],
         ))
-    return incidencias
+    return sorted(incidencias, key=lambda item: item["id"])
 
 
 def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
@@ -152,6 +156,7 @@ def exportar_respaldo(ruta, destino):
     destino = Path(destino)
     if destino.resolve() == Path(ruta).resolve():
         raise ValueError("El archivo de copia debe ser distinto de la base de datos local")
+    destino.parent.mkdir(parents=True, exist_ok=True)
     temporal = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -197,9 +202,16 @@ def exportar_csv(ruta, destino, buscar=None, estado=None, sincronizacion=None, o
         }[clasificar_sincronizacion(incidencia, cambios)]
         filas.append((incidencia, estado_sync))
 
+    sincronizacion_por_id = {incidencia["id"]: estado_sync for incidencia, estado_sync in filas}
+    filas = [
+        (incidencia, sincronizacion_por_id[incidencia["id"]])
+        for incidencia in ordenar_incidencias([incidencia for incidencia, _ in filas], orden)
+    ]
+
     destino = Path(destino)
     if destino.resolve() == Path(ruta).resolve():
         raise ValueError("El archivo CSV debe ser distinto de la base de datos local")
+    destino.parent.mkdir(parents=True, exist_ok=True)
     temporal = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -413,14 +425,58 @@ def resolver(ruta, incidencia_id, opcion, titulo=None, descripcion=None, estado=
         return {"id": incidencia_id, "resolucion": opcion, "pendiente": "publicar"}
 
 
+def leer_respuesta_json(respuesta):
+    try:
+        return json.load(respuesta)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        codigo = getattr(respuesta, "status", getattr(respuesta, "code", None))
+        contexto = f" HTTP {codigo}" if codigo is not None else ""
+        raise ValueError(f"El servidor devolvió una respuesta JSON inválida{contexto}.") from error
+
+
 def pedir(url, cambio=None):
     datos = json.dumps(cambio).encode() if cambio is not None else None
     solicitud = Request(url, datos, {"Content-Type": "application/json"})
     with urlopen(solicitud, timeout=2) as respuesta:
-        return json.load(respuesta)
+        return leer_respuesta_json(respuesta)
+
+
+def validar_incidencia_remota(incidencia):
+    if not isinstance(incidencia, dict):
+        raise ValueError("El servidor devolvió una incidencia inválida")
+    try:
+        if str(UUID(incidencia.get("id", ""))) != incidencia["id"]:
+            raise ValueError
+        validar_incidencia(incidencia["titulo"], incidencia["descripcion"], incidencia["estado"])
+    except (ValueError, TypeError, KeyError) as error:
+        raise ValueError("El servidor devolvió una incidencia inválida") from error
+    version = incidencia.get("version")
+    if type(version) is not int or not 0 <= version < 2**63:
+        raise ValueError("El servidor devolvió una versión de incidencia inválida")
+
+
+def validar_confirmacion_cambio(confirmacion, cambio):
+    validar_cambio(cambio)
+    if (not isinstance(confirmacion, dict) or confirmacion.get("id") != cambio["id"]
+            or type(confirmacion.get("version")) is not int
+            or confirmacion["version"] != cambio["version_base"] + 1):
+        raise ValueError("El servidor devolvió una confirmación de cambio inválida")
+    if cambio.get("accion") == "eliminar":
+        if confirmacion.get("eliminada") is not True:
+            raise ValueError("El servidor devolvió una confirmación de eliminación inválida")
+    else:
+        validar_incidencia_remota(confirmacion)
 
 
 def guardar_instantanea(db, remotas):
+    if not isinstance(remotas, list):
+        raise ValueError("El servidor devolvió una instantánea de incidencias inválida")
+    ids = set()
+    for remota in remotas:
+        validar_incidencia_remota(remota)
+        if remota["id"] in ids:
+            raise ValueError("El servidor devolvió incidencias duplicadas en la instantánea")
+        ids.add(remota["id"])
     cola = db.execute("SELECT incidencia_id FROM pendientes").fetchall()
     ids_pendientes = {fila["incidencia_id"] for fila in cola}
     ids_remotos = {fila["id"] for fila in remotas}
@@ -441,6 +497,8 @@ def tomar_instantanea_base(db, url):
             if error.code == 404:
                 return None
             raise
+    if not isinstance(estado, dict) or type(estado.get("cursor")) is not int or estado["cursor"] < 0:
+        raise ValueError("El servidor devolvió un cursor de sincronización inválido")
     remotas = pedir(url + "/incidencias")
     guardar_instantanea(db, remotas)
     cursor = estado["cursor"]
@@ -459,8 +517,8 @@ def sincronizar_eventos(db, url, cursor):
                 if error.code == 404:
                     return None
                 if error.code == 409 and not reiniciado:
-                    detalle = json.load(error)
-                    if detalle.get("error") == "cursor_fuera_de_rango":
+                    detalle = leer_respuesta_json(error)
+                    if isinstance(detalle, dict) and detalle.get("error") == "cursor_fuera_de_rango":
                         cursor = tomar_instantanea_base(db, url)
                         if cursor is None:
                             return None
@@ -468,14 +526,36 @@ def sincronizar_eventos(db, url, cursor):
                         continue
                 raise
 
-        if (not isinstance(pagina.get("eventos"), list)
+        if (not isinstance(pagina, dict)
+                or not isinstance(pagina.get("eventos"), list)
                 or type(pagina.get("siguiente")) is not int
                 or type(pagina.get("cursor")) is not int
                 or type(pagina.get("completo")) is not bool
                 or pagina["siguiente"] < cursor
                 or pagina["siguiente"] > pagina["cursor"]
+                or pagina["cursor"] >= 2**63
+                or pagina["completo"] != (pagina["siguiente"] >= pagina["cursor"])
+                or (not pagina["eventos"] and pagina["siguiente"] != cursor)
                 or (pagina["siguiente"] == cursor and not pagina["completo"])):
             raise ValueError("El servidor devolvió una página de eventos inválida")
+        cursor_evento = cursor
+        for evento in pagina["eventos"]:
+            if (not isinstance(evento, dict) or "incidencia" not in evento
+                    or type(evento.get("cursor")) is not int
+                    or evento["cursor"] <= cursor_evento or evento["cursor"] > pagina["siguiente"]):
+                raise ValueError("El servidor devolvió un evento inválido")
+            try:
+                if str(UUID(evento.get("id", ""))) != evento["id"]:
+                    raise ValueError
+            except (ValueError, TypeError, KeyError) as error:
+                raise ValueError("El servidor devolvió un evento inválido") from error
+            if evento.get("incidencia") is not None:
+                validar_incidencia_remota(evento["incidencia"])
+                if evento["incidencia"]["id"] != evento["id"]:
+                    raise ValueError("El evento no coincide con la incidencia indicada")
+            cursor_evento = evento["cursor"]
+        if pagina["eventos"] and pagina["eventos"][-1]["cursor"] != pagina["siguiente"]:
+            raise ValueError("El servidor devolvió un cursor de eventos incoherente")
         for evento in pagina["eventos"]:
             pendiente = db.execute(
                 "SELECT 1 FROM pendientes WHERE incidencia_id = ? LIMIT 1", (evento["id"],)
@@ -533,12 +613,14 @@ def sincronizar(ruta, url):
                             else "sincronizado")
 
                 try:
-                    pedir(url + "/cambios", json.loads(fila["cambio"]))
+                    cambio = json.loads(fila["cambio"])
+                    confirmacion = pedir(url + "/cambios", cambio)
+                    validar_confirmacion_cambio(confirmacion, cambio)
                 except HTTPError as error:
                     with error:
                         if error.code == 409:
                             db.execute("UPDATE pendientes SET conflicto = ? WHERE orden = ?",
-                                       (json.dumps(json.load(error)), fila["orden"]))
+                                       (json.dumps(leer_respuesta_json(error)), fila["orden"]))
                             continue
                         return f"error HTTP {error.code}"
                 db.execute("DELETE FROM pendientes WHERE orden = ?", (fila["orden"],))
@@ -571,7 +653,7 @@ def main():
     listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     listado.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                          help="filtra por estado de sincronización")
-    listado.add_argument("--orden", choices=("id", "titulo", "estado"), default="id",
+    listado.add_argument("--orden", choices=("id", "titulo", "titulo-desc", "estado"), default="id",
                          help="ordena las incidencias por ID, título o estado")
     exportar = comandos.add_parser("exportar")
     exportar.add_argument("archivo")
@@ -581,7 +663,7 @@ def main():
     exportar_csv_parser.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     exportar_csv_parser.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                                      help="filtra por estado de sincronización")
-    exportar_csv_parser.add_argument("--orden", choices=("id", "titulo", "estado"), default="id",
+    exportar_csv_parser.add_argument("--orden", choices=("id", "titulo", "titulo-desc", "estado"), default="id",
                                      help="ordena las filas por ID, título o estado")
     restaurar = comandos.add_parser("restaurar")
     restaurar.add_argument("archivo")
@@ -610,7 +692,7 @@ def main():
         else:
             resultado = {"estado": sincronizar(args.db, args.url)}
         print(json.dumps(resultado, ensure_ascii=False, indent=2))
-    except (ValueError, OSError) as error:
+    except (ValueError, OSError, sqlite3.Error) as error:
         parser.error(str(error))
 
 

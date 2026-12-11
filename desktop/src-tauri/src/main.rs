@@ -3,7 +3,7 @@
 use std::{
     fs,
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
+    net::{Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
@@ -61,7 +61,48 @@ fn validar_url(valor: &str) -> Result<Option<String>, String> {
     {
         return Err("Introduce un servidor válido, sin ruta, usuario ni contraseña.".into());
     }
+    validar_autoridad(autoridad)?;
     Ok(Some(format!("{esquema}://{autoridad}")))
+}
+
+fn validar_autoridad(autoridad: &str) -> Result<(), String> {
+    let error = "Introduce un host válido y un puerto entre 1 y 65535.";
+    if let Some(resto) = autoridad.strip_prefix('[') {
+        let Some((direccion, sufijo)) = resto.split_once(']') else {
+            return Err(error.into());
+        };
+        direccion.parse::<Ipv6Addr>().map_err(|_| error)?;
+        if sufijo.is_empty() {
+            return Ok(());
+        }
+        let Some(puerto) = sufijo.strip_prefix(':') else {
+            return Err(error.into());
+        };
+        validar_puerto(puerto, error)
+    } else {
+        let mut partes = autoridad.split(':');
+        let host = partes.next().unwrap_or_default();
+        let puerto = partes.next();
+        if partes.next().is_some()
+            || host.is_empty()
+            || !host.chars().all(|caracter| {
+                caracter.is_ascii_alphanumeric() || matches!(caracter, '.' | '-')
+            })
+        {
+            return Err(error.into());
+        }
+        if let Some(puerto) = puerto {
+            validar_puerto(puerto, error)?;
+        }
+        Ok(())
+    }
+}
+
+fn validar_puerto(puerto: &str, error: &str) -> Result<(), String> {
+    match puerto.parse::<u16>() {
+        Ok(numero) if numero > 0 => Ok(()),
+        _ => Err(error.into()),
+    }
 }
 
 fn es_servidor_local(url: &str) -> bool {

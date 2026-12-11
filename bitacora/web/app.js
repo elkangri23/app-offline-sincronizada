@@ -1,10 +1,40 @@
+function leerPreferencia(clave) {
+  try {
+    return localStorage.getItem(clave);
+  } catch {
+    return null;
+  }
+}
+
+function guardarPreferencia(clave, valor) {
+  try {
+    localStorage.setItem(clave, valor);
+    return true;
+  } catch {
+    // Las preferencias no deben impedir que la base local siga funcionando.
+    return false;
+  }
+}
+
+function borrarPreferencia(clave) {
+  try {
+    localStorage.removeItem(clave);
+    return true;
+  } catch {
+    // La preferencia puede conservarse si el navegador bloquea localStorage.
+    return false;
+  }
+}
+
 const DB_NAME = "bitacora-local";
 const DB_VERSION = 2;
 const CURSOR_KEY = "cursor-servidor";
 const LAST_SYNC_KEY = "ultimo-contacto";
-const TIEMPO_ESPERA_RED_MS = 10_000;
+const MENSAJE_PESTANAS_KEY = "bitacora-mensaje-pestanas";
+const SYNC_LOCK_NAME = "bitacora-sincronizacion";
+const TIMEOUT_PETICION_MS = 10_000;
 let API_BASE = (
-  localStorage.getItem("bitacora-servidor")
+  leerPreferencia("bitacora-servidor")
   ?? (window.__TAURI__ || location.hostname === "tauri.localhost" || location.protocol === "tauri:"
     ? "http://127.0.0.1:8000"
     : "")
@@ -16,6 +46,7 @@ const elementos = {
   connectionLabel: document.querySelector("#connection-label"),
   syncTitle: document.querySelector("#sync-title"),
   syncDetail: document.querySelector("#sync-detail"),
+  syncProgress: document.querySelector("#sync-progress"),
   syncButton: document.querySelector("#sync-button"),
   importButton: document.querySelector("#import-button"),
   importFile: document.querySelector("#import-file"),
@@ -61,12 +92,36 @@ let db;
 let limiteIncidenciasVisibles = 50;
 let solicitudInstalacion = null;
 let canalActualizaciones = null;
-try {
-  if (typeof BroadcastChannel === "function") {
+function conectarCanalActualizaciones() {
+  if (canalActualizaciones || typeof BroadcastChannel !== "function") return;
+  try {
     canalActualizaciones = new BroadcastChannel("bitacora-actualizaciones");
+    canalActualizaciones.addEventListener("message", (evento) => {
+      procesarMensajePestanas(evento.data);
+    });
+  } catch {
+    canalActualizaciones = null;
   }
-} catch {
-  canalActualizaciones = null;
+}
+conectarCanalActualizaciones();
+
+function notificarPestanas(tipo) {
+  if (canalActualizaciones) {
+    try {
+      canalActualizaciones.postMessage(tipo);
+      return;
+    } catch {
+      canalActualizaciones = null;
+    }
+  }
+  try {
+    localStorage.setItem(MENSAJE_PESTANAS_KEY, JSON.stringify({
+      tipo,
+      marca: `${Date.now()}-${Math.random()}`,
+    }));
+  } catch {
+    // El almacenamiento puede estar desactivado; cada pestaña seguirá funcionando por separado.
+  }
 }
 let syncInProgress = false;
 let editingId = null;
@@ -84,6 +139,8 @@ function programarReintento() {
   if (!navigator.onLine || temporizadorReintento !== null) return;
   const demora = Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6)));
   reintentosFallidos += 1;
+  const segundos = Math.ceil(demora / 1_000);
+  elementos.syncDetail.textContent = `Próximo intento automático en ${segundos} ${segundos === 1 ? "segundo" : "segundos"}. Tus cambios siguen guardados en este dispositivo.`;
   temporizadorReintento = window.setTimeout(() => {
     temporizadorReintento = null;
     sincronizar();
@@ -199,6 +256,54 @@ function validarIncidenciaRespaldo(incidencia, contexto) {
   return incidencia;
 }
 
+function validarInstantaneaRemota(remotas) {
+  if (!Array.isArray(remotas)) {
+    throw new Error("El servidor devolvió una instantánea de incidencias inválida.");
+  }
+  const ids = new Set();
+  for (const incidencia of remotas) {
+    validarIncidenciaRespaldo(incidencia, "El servidor");
+    if (ids.has(incidencia.id)) {
+      throw new Error("El servidor devolvió incidencias duplicadas en la instantánea.");
+    }
+    ids.add(incidencia.id);
+  }
+  return remotas;
+}
+
+function validarConfirmacionRemota(confirmacion, cambio) {
+  if (!confirmacion || typeof confirmacion !== "object" || Array.isArray(confirmacion)
+    || confirmacion.id !== cambio.id || !Number.isSafeInteger(cambio.version_base)
+    || !Number.isSafeInteger(confirmacion.version)
+    || confirmacion.version !== cambio.version_base + 1) {
+    throw new Error("El servidor devolvió una confirmación de cambio inválida.");
+  }
+  if (cambio.accion === "eliminar") {
+    if (confirmacion.eliminada !== true) {
+      throw new Error("El servidor devolvió una confirmación de eliminación inválida.");
+    }
+  } else {
+    if (confirmacion.eliminada !== undefined) {
+      throw new Error("El servidor devolvió una confirmación de cambio inválida.");
+    }
+    validarIncidenciaRespaldo(confirmacion, "El servidor");
+  }
+}
+
+function validarConflictoRemoto(conflicto, id) {
+  if (!conflicto || typeof conflicto !== "object" || Array.isArray(conflicto)
+    || typeof conflicto.error !== "string") {
+    throw new Error("El servidor devolvió un conflicto inválido.");
+  }
+  if (conflicto.actual !== undefined && conflicto.actual !== null) {
+    validarIncidenciaRespaldo(conflicto.actual, "El servidor");
+    if (conflicto.actual.id !== id) {
+      throw new Error("El conflicto no coincide con la incidencia indicada.");
+    }
+  }
+  return conflicto;
+}
+
 function adaptarRespaldoCliAnterior(datos) {
   if (datos?.formato !== "bitacora-cli-respaldo"
     || !Array.isArray(datos.incidencias) || !Array.isArray(datos.pendientes)) return datos;
@@ -281,20 +386,26 @@ async function importarRespaldo(archivo) {
       `Se reemplazarán los datos locales por ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones pendientes. La cola se sincronizará con el servidor seleccionado. ¿Continuar?`,
     );
     if (!aceptar) return;
-    if (syncInProgress) throw new Error("La sincronización comenzó; inténtalo de nuevo cuando termine.");
-
-    const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
-    const terminado = transaccionTerminada(tx);
-    const incidencias = tx.objectStore("incidencias");
-    const pendientes = tx.objectStore("pendientes");
-    tx.objectStore("meta").clear();
-    incidencias.clear();
-    pendientes.clear();
-    for (const incidencia of datos.incidencias) incidencias.put(incidencia);
-    for (const fila of datos.pendientes) {
-      pendientes.add({ cambio: fila.cambio, conflicto: fila.conflicto });
+    const reemplazarEstadoLocal = async () => {
+      if (syncInProgress) throw new Error("La sincronización comenzó; inténtalo de nuevo cuando termine.");
+      const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
+      const terminado = transaccionTerminada(tx);
+      const incidencias = tx.objectStore("incidencias");
+      const pendientes = tx.objectStore("pendientes");
+      tx.objectStore("meta").clear();
+      incidencias.clear();
+      pendientes.clear();
+      for (const incidencia of datos.incidencias) incidencias.put(incidencia);
+      for (const fila of datos.pendientes) {
+        pendientes.add({ cambio: fila.cambio, conflicto: fila.conflicto });
+      }
+      await terminado;
+    };
+    if (navigator.locks?.request) {
+      await navigator.locks.request(SYNC_LOCK_NAME, reemplazarEstadoLocal);
+    } else {
+      await reemplazarEstadoLocal();
     }
-    await terminado;
     await mostrarUltimoContacto();
     elementos.exportStatus.textContent = `Copia restaurada: ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones.`;
     elementos.exportStatus.hidden = false;
@@ -316,12 +427,21 @@ function crear(tag, clase, texto) {
   return nodo;
 }
 
-function obtenerConflicto(pendientes, id) {
-  return pendientes.find((fila) => fila.cambio.id === id && fila.conflicto)?.conflicto || null;
+function agruparPendientes(pendientes) {
+  const grupos = new Map();
+  for (const fila of pendientes) {
+    const id = fila.cambio.id;
+    if (!grupos.has(id)) grupos.set(id, []);
+    grupos.get(id).push(fila);
+  }
+  return grupos;
 }
 
-function clasificarSincronizacion(incidencia, pendientes) {
-  const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
+function obtenerConflicto(cambios) {
+  return cambios.find((fila) => fila.conflicto)?.conflicto || null;
+}
+
+function clasificarSincronizacion(incidencia, cambios) {
   if (cambios.some((fila) => fila.conflicto)) return "conflicto";
   if (incidencia.eliminando || cambios.some((fila) => fila.cambio.accion === "eliminar")) {
     return "eliminando";
@@ -348,7 +468,7 @@ function ordenarIncidencias(incidencias) {
   return ordenadas.sort((a, b) => (b.actualizada || 0) - (a.actualizada || 0) || porTitulo(a, b));
 }
 
-function filtrarIncidencias(incidencias, pendientes) {
+function filtrarIncidencias(incidencias, pendientesPorId) {
   const consulta = elementos.searchInput.value.trim().toLocaleLowerCase("es");
   const estadoSeleccionado = elementos.stateFilter.value;
   const sincronizacionSeleccionada = elementos.syncFilter.value;
@@ -357,12 +477,34 @@ function filtrarIncidencias(incidencias, pendientes) {
     return (!consulta || texto.includes(consulta))
       && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado)
       && (!sincronizacionSeleccionada
-        || clasificarSincronizacion(incidencia, pendientes) === sincronizacionSeleccionada);
+        || clasificarSincronizacion(incidencia, pendientesPorId.get(incidencia.id) || [])
+          === sincronizacionSeleccionada);
   });
 }
 
 async function copiarEnlaceIncidencia(id) {
-  const enlace = new URL(location.href);
+  let base;
+  try {
+    base = new URL(API_BASE || location.origin);
+    const host = base.hostname.replace(/^\[|\]$/g, "");
+    if (window.__TAURI__?.core?.invoke && ["127.0.0.1", "localhost", "::1"].includes(host)) {
+      if (!esServidorLocalIntegrado(API_BASE)) {
+        throw new Error("El servidor seleccionado solo usa una dirección local y no se puede compartir por red.");
+      }
+      const estado = interpretarEstadoRed(
+        await window.__TAURI__.core.invoke("backend_lan_status"),
+      );
+      if (!estado.activo || !estado.direcciones.length) {
+        throw new Error("Activa el acceso desde la red local en Servidor para compartir este enlace.");
+      }
+      base.hostname = estado.direcciones[0];
+    }
+  } catch (error) {
+    elementos.exportStatus.textContent = error.message || "No se pudo preparar el enlace compartido.";
+    elementos.exportStatus.hidden = false;
+    return;
+  }
+  const enlace = new URL("/", base);
   enlace.searchParams.set("buscar", id);
   const textoEnlace = enlace.toString();
   try {
@@ -383,6 +525,24 @@ function actualizarBusquedaEnUrl() {
   history.replaceState(null, "", url);
 }
 
+function normalizarBaseServidor(valor) {
+  const direccion = valor || (window.__TAURI__ ? "http://127.0.0.1:8000" : location.origin);
+  const destino = new URL(direccion, location.origin);
+  const host = destino.hostname.replace(/^\[|\]$/g, "");
+  if (["localhost", "127.0.0.1"].includes(host)) {
+    return `${destino.protocol}//127.0.0.1:${destino.port || (destino.protocol === "https:" ? "443" : "80")}`;
+  }
+  return destino.origin;
+}
+
+function esServidorLocalIntegrado(valor) {
+  const direccion = valor || (window.__TAURI__ ? "http://127.0.0.1:8000" : location.origin);
+  const destino = new URL(direccion, location.origin);
+  const host = destino.hostname.replace(/^\[|\]$/g, "");
+  return destino.protocol === "http:" && ["localhost", "127.0.0.1"].includes(host)
+    && destino.port === "8000";
+}
+
 function campoCsv(valor) {
   const texto = String(valor ?? "");
   const seguro = /^\s*[=+\-@]/.test(texto) ? `'${texto}` : texto;
@@ -393,7 +553,8 @@ async function exportarCsv() {
   elementos.csvExportButton.disabled = true;
   try {
     const { incidencias: filasIncidencias, pendientes } = await leerEstadoLocal();
-    const visibles = filtrarIncidencias(ordenarIncidencias(filasIncidencias), pendientes);
+    const pendientesPorId = agruparPendientes(pendientes);
+    const visibles = filtrarIncidencias(ordenarIncidencias(filasIncidencias), pendientesPorId);
     const filas = visibles.map((incidencia) => {
       return [
         incidencia.id,
@@ -401,7 +562,9 @@ async function exportarCsv() {
         incidencia.descripcion,
         ESTADOS[incidencia.estado] || incidencia.estado,
         incidencia.version,
-        ETIQUETAS_SINCRONIZACION[clasificarSincronizacion(incidencia, pendientes)],
+        ETIQUETAS_SINCRONIZACION[clasificarSincronizacion(
+          incidencia, pendientesPorId.get(incidencia.id) || [],
+        )],
       ];
     });
     const contenido = [
@@ -417,7 +580,7 @@ async function exportarCsv() {
     enlace.click();
     enlace.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    elementos.exportStatus.textContent = `CSV descargado: ${visibles.length} incidencias visibles.`;
+    elementos.exportStatus.textContent = `CSV descargado: ${visibles.length} resultados filtrados.`;
     elementos.exportStatus.hidden = false;
   } catch (error) {
     elementos.exportStatus.textContent = error.message || "No se pudo exportar el CSV.";
@@ -432,11 +595,12 @@ async function dibujar(notificarOtrasPestanas = false) {
     leerTodo("incidencias"),
     leerTodo("pendientes"),
   ]);
+  const pendientesPorId = agruparPendientes(pendientes);
   const incidencias = ordenarIncidencias(filasIncidencias);
   const consulta = elementos.searchInput.value.trim();
   const estadoSeleccionado = elementos.stateFilter.value;
   const syncSeleccionada = elementos.syncFilter.value;
-  const visibles = filtrarIncidencias(incidencias, pendientes);
+  const visibles = filtrarIncidencias(incidencias, pendientesPorId);
   elementos.issueList.replaceChildren();
   elementos.stateSummary.hidden = incidencias.length === 0;
   const conteosEstado = incidencias.reduce((conteos, incidencia) => {
@@ -455,35 +619,41 @@ async function dibujar(notificarOtrasPestanas = false) {
   elementos.listTools.hidden = incidencias.length === 0;
   elementos.emptyState.hidden = incidencias.length !== 0;
   elementos.filterEmptyState.hidden = incidencias.length === 0 || visibles.length !== 0;
-  elementos.issueCount.textContent = consulta || estadoSeleccionado || syncSeleccionada
-    ? `${visibles.length} de ${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`
-    : `${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`;
-  elementos.csvExportButton.disabled = visibles.length === 0;
   const mostradas = Math.min(visibles.length, limiteIncidenciasVisibles);
+  const hayFiltros = Boolean(consulta || estadoSeleccionado || syncSeleccionada);
+  elementos.issueCount.textContent = mostradas < visibles.length
+    ? `Mostrando ${mostradas} de ${visibles.length} ${hayFiltros ? "resultados" : "incidencias"}`
+    : hayFiltros
+      ? `${visibles.length} de ${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`
+      : `${incidencias.length} ${incidencias.length === 1 ? "incidencia" : "incidencias"}`;
+  elementos.csvExportButton.disabled = visibles.length === 0;
   elementos.loadMoreButton.hidden = visibles.length <= mostradas;
   if (!elementos.loadMoreButton.hidden) {
     elementos.loadMoreButton.textContent = `Mostrar ${Math.min(50, visibles.length - mostradas)} más`;
   }
 
   const conflictos = pendientes.filter((fila) => fila.conflicto).length;
-  elementos.pendingCount.textContent = conflictos
-    ? `${conflictos} ${conflictos === 1 ? "conflicto" : "conflictos"}`
-    : pendientes.length
-      ? `${pendientes.length} ${pendientes.length === 1 ? "cambio pendiente" : "cambios pendientes"}`
-      : "Todo al día";
+  const cambiosSinConflicto = pendientes.length - conflictos;
+  const resumenPendientes = [];
+  if (conflictos) {
+    resumenPendientes.push(`${conflictos} ${conflictos === 1 ? "conflicto" : "conflictos"}`);
+  }
+  if (cambiosSinConflicto) {
+    resumenPendientes.push(`${cambiosSinConflicto} ${cambiosSinConflicto === 1 ? "cambio pendiente" : "cambios pendientes"}`);
+  }
+  elementos.pendingCount.textContent = resumenPendientes.join(" · ") || "Todo al día";
 
   for (const incidencia of visibles.slice(0, limiteIncidenciasVisibles)) {
-    elementos.issueList.append(crearTarjeta(incidencia, pendientes));
+    elementos.issueList.append(crearTarjeta(incidencia, pendientesPorId.get(incidencia.id) || []));
   }
-  if (notificarOtrasPestanas) canalActualizaciones?.postMessage("actualizar");
+  if (notificarOtrasPestanas) notificarPestanas("actualizar");
 }
 
-function crearTarjeta(incidencia, pendientes) {
+function crearTarjeta(incidencia, cambios) {
   const tarjeta = crear("article", "issue-card");
   const filaSuperior = crear("div", "issue-top");
   const estado = crear("span", `state ${incidencia.estado}`, ESTADOS[incidencia.estado] || incidencia.estado);
-  const cambios = pendientes.filter((fila) => fila.cambio.id === incidencia.id);
-  const conflicto = obtenerConflicto(pendientes, incidencia.id);
+  const conflicto = obtenerConflicto(cambios);
   const eliminando = incidencia.eliminando || cambios.some((fila) => fila.cambio.accion === "eliminar");
   tarjeta.classList.toggle("deleting", Boolean(eliminando));
   const acciones = crear("div", "issue-actions");
@@ -659,7 +829,7 @@ function interpretarEstadoRed(valor) {
 
 function mostrarEstadoRed(estado) {
   elementos.lanShareInput.checked = estado.activo;
-  const servidorLocal = ["http://127.0.0.1:8000", "http://localhost:8000"].includes(API_BASE);
+  const servidorLocal = esServidorLocalIntegrado(API_BASE);
   elementos.lanShareInput.disabled = !servidorLocal;
   if (!servidorLocal) {
     elementos.lanShareStatus.textContent = "Selecciona el servidor local para compartir este equipo.";
@@ -726,19 +896,44 @@ async function guardarConfiguracionServidor(evento) {
     return;
   }
 
+  const servidorCambia = normalizarBaseServidor(API_BASE) !== normalizarBaseServidor(url);
+  if (servidorCambia && db) {
+    let pendientes;
+    try {
+      pendientes = await leerTodo("pendientes");
+    } catch (error) {
+      elementos.serverError.textContent = error.message || "No se pudo consultar la cola de cambios pendientes.";
+      elementos.serverError.hidden = false;
+      return;
+    }
+    if (pendientes.length && !window.confirm(
+      `Hay ${pendientes.length} operaciones pendientes. Si cambias de servidor, se intentarán enviar allí y podrían quedar en conflicto. ¿Continuar?`,
+    )) return;
+  }
+
   elementos.saveServerButton.disabled = true;
   try {
+    let preferenciaGuardada = true;
     if (window.__TAURI__?.core?.invoke) {
       API_BASE = await window.__TAURI__.core.invoke("set_backend_url", { url });
     } else {
       const mismaPagina = !url || url === location.origin;
-      if (mismaPagina) localStorage.removeItem("bitacora-servidor");
-      else localStorage.setItem("bitacora-servidor", url);
+      preferenciaGuardada = mismaPagina
+        ? borrarPreferencia("bitacora-servidor")
+        : guardarPreferencia("bitacora-servidor", url);
       API_BASE = mismaPagina ? "" : url;
+    }
+    if (servidorCambia) {
+      await reiniciarCursorServidor();
+      notificarPestanas("servidor-cambio");
     }
     elementos.serverDialog.close();
     await refrescarCompartirRed();
     await sincronizar();
+    if (!preferenciaGuardada) {
+      elementos.exportStatus.textContent = "El servidor queda seleccionado en esta sesión; el navegador no permitió guardar la preferencia.";
+      elementos.exportStatus.hidden = false;
+    }
   } catch (error) {
     elementos.serverError.textContent = error.message || "No se pudo guardar la dirección del servidor.";
     elementos.serverError.hidden = false;
@@ -880,9 +1075,7 @@ async function resolverConflicto(id, opcion, conflicto) {
 
 async function pedirJson(url, opciones = {}) {
   const controlador = new AbortController();
-  const temporizador = window.setTimeout(
-    () => controlador.abort(), TIEMPO_ESPERA_RED_MS,
-  );
+  const temporizador = window.setTimeout(() => controlador.abort(), TIMEOUT_PETICION_MS);
   try {
     const respuesta = await fetch(url, {
       cache: "no-store",
@@ -919,6 +1112,7 @@ async function guardarConfirmacion(confirmada, operacion) {
 }
 
 async function guardarInstantanea(remotas) {
+  validarInstantaneaRemota(remotas);
   const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
@@ -950,6 +1144,16 @@ async function guardarCursor(cursor) {
   await terminado;
 }
 
+async function reiniciarCursorServidor() {
+  const tx = db.transaction("meta", "readwrite");
+  const terminado = transaccionTerminada(tx);
+  const meta = tx.objectStore("meta");
+  meta.delete(CURSOR_KEY);
+  meta.delete(LAST_SYNC_KEY);
+  await terminado;
+  await mostrarUltimoContacto();
+}
+
 async function mostrarUltimoContacto(marca = null) {
   if (marca === null) {
     const tx = db.transaction("meta", "readonly");
@@ -976,8 +1180,11 @@ async function guardarUltimoContacto() {
 async function tomarInstantaneaBase() {
   const { respuesta: respuestaCursor, cuerpo: estado } = await pedirJson(`${API_BASE}/eventos?solo_cursor=1`);
   if (respuestaCursor.status === 404) return null;
-  if (!respuestaCursor.ok || !Number.isSafeInteger(estado.cursor)) {
-    throw crearErrorHttp(respuestaCursor, estado.error || "No se pudo leer el cursor de sincronización.");
+  if (!respuestaCursor.ok) {
+    throw crearErrorHttp(respuestaCursor, estado?.error || "No se pudo leer el cursor de sincronización.");
+  }
+  if (!estado || !Number.isSafeInteger(estado.cursor) || estado.cursor < 0) {
+    throw new Error("El servidor devolvió un cursor de sincronización inválido.");
   }
   const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
   if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
@@ -1012,21 +1219,44 @@ async function sincronizarEventos(cursor) {
   while (true) {
     const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/eventos?desde=${desde}&limite=500`);
     if (respuesta.status === 404) return null;
-    if (respuesta.status === 409 && cuerpo.error === "cursor_fuera_de_rango" && !reiniciado) {
+    if (respuesta.status === 409 && cuerpo?.error === "cursor_fuera_de_rango" && !reiniciado) {
       const base = await tomarInstantaneaBase();
       if (base === null) return null;
       desde = base;
       reiniciado = true;
       continue;
     }
-    if (!respuesta.ok || !Array.isArray(cuerpo.eventos)
+    if (!respuesta.ok || !cuerpo || typeof cuerpo !== "object" || Array.isArray(cuerpo)
+      || !Array.isArray(cuerpo.eventos)
       || !Number.isSafeInteger(cuerpo.siguiente) || !Number.isSafeInteger(cuerpo.cursor)
       || typeof cuerpo.completo !== "boolean") {
-      throw crearErrorHttp(respuesta, cuerpo.error || "No se pudo descargar los cambios del servidor.");
+      throw crearErrorHttp(respuesta, cuerpo?.error || "No se pudo descargar los cambios del servidor.");
     }
     if (cuerpo.siguiente < desde || cuerpo.siguiente > cuerpo.cursor
+      || cuerpo.completo !== (cuerpo.siguiente >= cuerpo.cursor)
+      || (!cuerpo.eventos.length && cuerpo.siguiente !== desde)
       || (cuerpo.siguiente === desde && !cuerpo.completo)) {
       throw new Error("El servidor devolvió un cursor de sincronización inválido.");
+    }
+    let cursorEvento = desde;
+    for (const evento of cuerpo.eventos) {
+      if (!evento || typeof evento !== "object" || Array.isArray(evento)
+        || !Object.hasOwn(evento, "incidencia") || !Number.isSafeInteger(evento.cursor)
+        || evento.cursor <= cursorEvento || evento.cursor > cuerpo.siguiente
+        || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(evento.id || "")) {
+        throw new Error("El servidor devolvió un evento de sincronización inválido.");
+      }
+      if (evento.incidencia !== null) {
+        validarIncidenciaRespaldo(evento.incidencia, "El servidor");
+        if (evento.incidencia.id !== evento.id) {
+          throw new Error("El evento no coincide con la incidencia indicada.");
+        }
+      }
+      cursorEvento = evento.cursor;
+    }
+    if (cuerpo.eventos.length
+      && cuerpo.eventos[cuerpo.eventos.length - 1].cursor !== cuerpo.siguiente) {
+      throw new Error("El servidor devolvió un cursor de eventos incoherente.");
     }
     await guardarEventos(cuerpo.eventos, cuerpo.siguiente);
     desde = cuerpo.siguiente;
@@ -1063,23 +1293,47 @@ function actualizarEstado(estado, detalle = "") {
   }
 }
 
+function formatearEspacio(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "";
+  const unidades = ["B", "KB", "MB", "GB"];
+  let cantidad = bytes;
+  let indice = 0;
+  while (cantidad >= 1024 && indice < unidades.length - 1) {
+    cantidad /= 1024;
+    indice += 1;
+  }
+  return `${cantidad.toLocaleString("es-ES", { maximumFractionDigits: cantidad < 10 ? 1 : 0 })} ${unidades[indice]}`;
+}
+
+async function detalleUsoAlmacenamiento(almacenamiento) {
+  if (!almacenamiento?.estimate) return "";
+  try {
+    const estimacion = await almacenamiento.estimate();
+    const cantidad = formatearEspacio(estimacion.usage);
+    return cantidad ? ` · uso aproximado del sitio: ${cantidad}` : "";
+  } catch {
+    return "";
+  }
+}
+
 async function actualizarProteccionAlmacenamiento() {
   const almacenamiento = navigator.storage;
+  const detalleUso = await detalleUsoAlmacenamiento(almacenamiento);
   if (!almacenamiento?.persisted || !almacenamiento?.persist) {
-    elementos.storageStatus.textContent = "La protección contra limpieza automática no está disponible.";
+    elementos.storageStatus.textContent = `La protección contra limpieza automática no está disponible.${detalleUso}`;
     elementos.storagePersistButton.hidden = true;
     return;
   }
   try {
     if (await almacenamiento.persisted()) {
-      elementos.storageStatus.textContent = "El navegador conservará estos datos al liberar espacio.";
+      elementos.storageStatus.textContent = `Protección activada.${detalleUso}`;
       elementos.storagePersistButton.hidden = true;
     } else {
-      elementos.storageStatus.textContent = "El navegador podría borrar estos datos si necesita espacio.";
+      elementos.storageStatus.textContent = `El navegador podría borrar estos datos si necesita espacio.${detalleUso}`;
       elementos.storagePersistButton.hidden = false;
     }
   } catch {
-    elementos.storageStatus.textContent = "No se pudo consultar la protección del almacenamiento.";
+    elementos.storageStatus.textContent = `No se pudo consultar la protección del almacenamiento.${detalleUso}`;
     elementos.storagePersistButton.hidden = false;
   }
 }
@@ -1089,13 +1343,14 @@ async function protegerAlmacenamiento() {
   try {
     const concedida = await navigator.storage.persist();
     if (concedida || await navigator.storage.persisted()) {
-      elementos.storageStatus.textContent = "El navegador conservará estos datos al liberar espacio.";
-      elementos.storagePersistButton.hidden = true;
+      await actualizarProteccionAlmacenamiento();
     } else {
-      elementos.storageStatus.textContent = "No se concedió la protección. Exporta una copia para conservar tus datos.";
+      const detalleUso = await detalleUsoAlmacenamiento(navigator.storage);
+      elementos.storageStatus.textContent = `No se concedió la protección.${detalleUso} Exporta una copia para conservar tus datos.`;
     }
   } catch {
-    elementos.storageStatus.textContent = "No se pudo activar la protección. Exporta una copia para conservar tus datos.";
+    const detalleUso = await detalleUsoAlmacenamiento(navigator.storage);
+    elementos.storageStatus.textContent = `No se pudo activar la protección.${detalleUso} Exporta una copia para conservar tus datos.`;
   } finally {
     elementos.storagePersistButton.disabled = false;
   }
@@ -1124,6 +1379,9 @@ async function ejecutarSincronizacion() {
     let hayConflicto = false;
     for (const [indice, fila] of cola.entries()) {
       actualizarEstado("syncing", `Revisando cambio ${indice + 1} de ${cola.length}…`);
+      elementos.syncProgress.max = cola.length;
+      elementos.syncProgress.value = indice + 1;
+      elementos.syncProgress.hidden = false;
       const id = fila.cambio.id;
       if (fila.conflicto) {
         bloqueadas.add(id);
@@ -1138,17 +1396,19 @@ async function ejecutarSincronizacion() {
         body: JSON.stringify(fila.cambio),
       });
       if (respuesta.status === 409) {
+        const conflicto = validarConflictoRemoto(cuerpo, id);
         const tx = db.transaction("pendientes", "readwrite");
         const terminado = transaccionTerminada(tx);
         const almacen = tx.objectStore("pendientes");
         const actual = await solicitud(almacen.get(fila.orden));
-        if (actual) almacen.put({ ...actual, conflicto: cuerpo });
+        if (actual) almacen.put({ ...actual, conflicto });
         await terminado;
         bloqueadas.add(id);
         hayConflicto = true;
       } else if (!respuesta.ok) {
-        throw crearErrorHttp(respuesta, cuerpo.error || `El servidor respondió ${respuesta.status}.`);
+        throw crearErrorHttp(respuesta, cuerpo?.error || `El servidor respondió ${respuesta.status}.`);
       } else {
+        validarConfirmacionRemota(cuerpo, fila.cambio);
         await guardarConfirmacion(cuerpo, fila.orden);
       }
     }
@@ -1173,6 +1433,7 @@ async function ejecutarSincronizacion() {
   } finally {
     syncInProgress = false;
     elementos.syncButton.disabled = false;
+    elementos.syncProgress.hidden = true;
     await dibujar(true);
     const restantes = await leerTodo("pendientes");
     const hayConflicto = restantes.some((fila) => fila.conflicto);
@@ -1190,13 +1451,28 @@ async function ejecutarSincronizacion() {
 function sincronizar() {
   limpiarReintento();
   if (navigator.locks?.request) {
-    return navigator.locks.request("bitacora-sincronizacion", ejecutarSincronizacion);
+    return navigator.locks.request(SYNC_LOCK_NAME, ejecutarSincronizacion);
   }
   return ejecutarSincronizacion();
 }
 
 document.querySelector("#new-button").addEventListener("click", () => abrirFormulario());
 document.querySelector("#empty-new-button").addEventListener("click", () => abrirFormulario());
+document.addEventListener("keydown", (evento) => {
+  if (evento.altKey || evento.ctrlKey || evento.metaKey || evento.shiftKey
+    || elementos.dialog.open || elementos.serverDialog.open) return;
+  const objetivo = evento.target;
+  if (objetivo instanceof HTMLElement
+    && (objetivo.isContentEditable || objetivo.matches("input, textarea, select"))) return;
+  if (evento.key === "/") {
+    evento.preventDefault();
+    elementos.searchInput.focus();
+    elementos.searchInput.select();
+  } else if (evento.key.toLowerCase() === "n") {
+    evento.preventDefault();
+    abrirFormulario();
+  }
+});
 document.querySelector("#sync-button").addEventListener("click", sincronizarPorAccion);
 elementos.importButton.addEventListener("click", () => elementos.importFile.click());
 elementos.importFile.addEventListener("change", () => importarRespaldo(elementos.importFile.files[0]));
@@ -1252,7 +1528,7 @@ elementos.syncFilter.addEventListener("change", () => {
 });
 elementos.sortFilter.addEventListener("change", () => {
   limiteIncidenciasVisibles = 50;
-  localStorage.setItem("bitacora-orden", elementos.sortFilter.value);
+  guardarPreferencia("bitacora-orden", elementos.sortFilter.value);
   dibujar();
 });
 elementos.stateSummary.addEventListener("click", (evento) => {
@@ -1289,15 +1565,43 @@ window.addEventListener("focus", sincronizarPorAccion);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") sincronizarPorAccion();
 });
-canalActualizaciones?.addEventListener("message", (evento) => {
-  if (evento.data === "actualizar") dibujar(false).catch(() => {});
+function procesarMensajePestanas(tipo) {
+  if (tipo === "actualizar") {
+    dibujar(false).catch(() => {});
+  } else if (tipo === "servidor-cambio") {
+    const actualizarServidor = async () => {
+      if (window.__TAURI__?.core?.invoke) {
+        API_BASE = await window.__TAURI__.core.invoke("backend_url");
+      } else {
+        API_BASE = (leerPreferencia("bitacora-servidor") || "").replace(/\/$/, "");
+      }
+      await reiniciarCursorServidor();
+      sincronizarPorAccion();
+    };
+    actualizarServidor().catch((error) => {
+      actualizarEstado("offline", error.message || "No se pudo actualizar el servidor seleccionado.");
+    });
+  }
+}
+
+window.addEventListener("storage", (evento) => {
+  if (evento.key !== MENSAJE_PESTANAS_KEY || !evento.newValue) return;
+  try {
+    procesarMensajePestanas(JSON.parse(evento.newValue).tipo);
+  } catch {
+    // Ignora notificaciones incompletas o ajenas a esta versión.
+  }
 });
-window.addEventListener("pagehide", () => canalActualizaciones?.close(), { once: true });
+window.addEventListener("pagehide", () => {
+  canalActualizaciones?.close();
+  canalActualizaciones = null;
+});
+window.addEventListener("pageshow", conectarCanalActualizaciones);
 
 async function iniciar() {
   try {
     await actualizarProteccionAlmacenamiento();
-    const ordenGuardado = localStorage.getItem("bitacora-orden");
+    const ordenGuardado = leerPreferencia("bitacora-orden");
     if (["recientes", "titulo_asc", "titulo_desc", "estado"].includes(ordenGuardado)) {
       elementos.sortFilter.value = ordenGuardado;
     }

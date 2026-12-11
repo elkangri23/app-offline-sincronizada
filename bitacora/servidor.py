@@ -37,6 +37,11 @@ ARCHIVOS_WEB = {
 }
 ORIGENES_TAURI = {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
 MAX_EVENTOS = 10000
+CSP_WEB = (
+    "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
+    "style-src 'self'; script-src 'self'; object-src 'none'; "
+    "base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
 
 
 def registrar_evento(db, incidencia_id, incidencia):
@@ -104,8 +109,10 @@ class API(BaseHTTPRequestHandler):
     def responder(self, estado, contenido):
         datos = json.dumps(contenido).encode()
         self.send_response(estado)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(datos)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.permitir_origen_tauri()
         self.end_headers()
         self.wfile.write(datos)
@@ -120,6 +127,10 @@ class API(BaseHTTPRequestHandler):
             self.send_header("Content-Type", tipo)
             self.send_header("Content-Length", str(len(datos)))
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Security-Policy", CSP_WEB)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             self.wfile.write(datos)
             return
@@ -273,9 +284,19 @@ def restaurar_respaldo(origen, destino):
     with closing(sqlite3.connect(origen)) as db:
         integridad = db.execute("PRAGMA integrity_check").fetchone()[0]
         tablas = {fila[0] for fila in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        esquemas = {
+            "incidencias": ("id", "titulo", "descripcion", "estado", "version"),
+            "operaciones": ("id", "cambio", "respuesta"),
+            "eventos": ("cursor", "incidencia_id", "incidencia"),
+        }
+        columnas = {
+            tabla: tuple(fila[1] for fila in db.execute(f"PRAGMA table_info({tabla})"))
+            for tabla in esquemas
+        }
     requeridas = {"incidencias", "operaciones", "eventos"}
-    if integridad != "ok" or not requeridas.issubset(tablas):
-        raise ValueError("El archivo no es un respaldo íntegro de Bitácora")
+    if (integridad != "ok" or not requeridas.issubset(tablas)
+            or any(columnas[tabla] != esquema for tabla, esquema in esquemas.items())):
+        raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
     copia = copiar_base_sqlite(origen, destino, sobrescribir=False)
     copia["restaurado_desde"] = str(origen)
     return copia

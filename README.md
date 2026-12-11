@@ -105,8 +105,11 @@ instantánea del servidor seleccionado. Exige `--confirmar` porque elimina el
 estado actual del cliente antes de cargar el respaldo.
 `exportar-csv` genera un CSV que puede abrirse en una hoja de cálculo y admite
 los mismos filtros `--buscar`, `--estado` y `--sincronizacion` que `listar`.
-Ambos comandos aceptan `--orden id`, `--orden titulo` o `--orden estado`; el
-orden también se aplica a las filas del CSV y funciona sin conexión.
+Ambos comandos aceptan `--orden id`, `--orden titulo`, `--orden titulo-desc`
+o `--orden estado`; el orden también se aplica a las filas del CSV y funciona
+sin conexión.
+`exportar`, `exportar-csv` y los respaldos del servidor crean las carpetas de
+destino que aún no existan.
 
 Para crear una copia consistente de la base compartida del servidor, indica la
 ruta de esa base con `--db` y el destino con `--respaldo`. El servidor puede
@@ -126,6 +129,9 @@ archivo actual; la ruta de destino debe ser nueva:
 python3 -m bitacora.servidor --restaurar-respaldo copias/servidor.sqlite --db restaurado.sqlite
 python3 -m bitacora.servidor --db restaurado.sqlite
 ```
+
+Antes de copiar, la restauración comprueba la integridad SQLite y que las tablas
+y columnas necesarias sean compatibles con Bitácora.
 
 | Componente | Responsabilidad |
 | --- | --- |
@@ -170,6 +176,9 @@ También se puede usar **Sincronizar ahora** para reintentar manualmente.
 Si el servidor no responde, la app reintenta automáticamente cada vez más
 espaciado, hasta un minuto entre intentos. Los errores que requieren corregir
 un cambio pendiente se muestran para que no se repitan automáticamente.
+La tarjeta de sincronización muestra el tiempo programado hasta el siguiente
+reintento automático; volver a la pestaña o pulsar **Sincronizar ahora** lo adelanta.
+Al enviar una cola de cambios, la tarjeta también muestra su progreso.
 Al procesar una cola, la tarjeta de sincronización indica el cambio que está revisando.
 El pie de la página muestra cuándo fue el último contacto correcto con el
 servidor y conserva esa hora al reiniciar el navegador.
@@ -179,10 +188,13 @@ También se puede filtrar por sincronización para ver conflictos, cambios
 pendientes, eliminaciones pendientes o incidencias ya sincronizadas.
 La lista y el CSV se pueden ordenar por actualización reciente, título o estado;
 la preferencia se guarda en el dispositivo.
+En la web, `/` enfoca la búsqueda y `N` abre el formulario de una incidencia;
+los atajos no actúan mientras se escribe en un campo o un diálogo está abierto.
 La web muestra hasta 50 incidencias a la vez y permite cargar más; los filtros
 buscan en toda la lista y el CSV exporta todos los resultados filtrados.
 Si se abre la bitácora en varias pestañas del mismo navegador, cada una refresca
-su lista cuando otra cambia los datos locales.
+su lista cuando otra cambia los datos locales; en navegadores sin canal entre
+pestañas, la app usa los eventos del almacenamiento local como alternativa.
 Un resumen muestra los totales por estado; sus contadores aplican el filtro con
 un clic.
 Cuando no hay coincidencias, **Limpiar filtros** restablece todos los controles.
@@ -197,7 +209,8 @@ y los conflictos guardados en este dispositivo; se puede generar sin conexión.
 **Restaurar copia** valida ese JSON y reemplaza el estado local tras confirmarlo.
 El pie de página indica si el navegador puede limpiar el almacenamiento local;
 cuando es compatible, **Proteger datos locales** solicita que lo conserve al
-liberar espacio. Si no concede esa protección, exporta copias con regularidad.
+liberar espacio y muestra una estimación del uso del sitio. Si no concede esa
+protección, exporta copias con regularidad.
 La cola restaurada se reanuda contra el servidor que esté seleccionado. El
 formato también se comparte con los comandos de copia del cliente de terminal.
 La web también acepta copias CLI creadas con la versión anterior del formato.
@@ -294,6 +307,11 @@ También puedes compartir el servidor que inicia la app de escritorio: abre
 **Servidor**, activa **Permitir acceso desde la red local** y usa una de las
 direcciones que muestra para conectar otros navegadores o clientes Tauri. La
 opción queda guardada para el siguiente inicio.
+Al copiar un enlace de incidencia desde el escritorio, la app usa esa dirección
+de red; activa el acceso local antes de compartirlo.
+Al cambiar el servidor, Bitácora reinicia el cursor para descargar una
+instantánea completa. Si hay operaciones pendientes, pide confirmación porque
+se intentarán enviar al servidor seleccionado.
 
 El modo de red local no ofrece autenticación ni cifrado TLS; úsalo solo en una
 red de confianza y con datos de prueba. Si el servidor incluido no se puede

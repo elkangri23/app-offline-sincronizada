@@ -93,10 +93,10 @@
       <form id="issue-form" method="dialog">
         <div class="dialog-heading"><div><p class="eyebrow">BITÁCORA</p><h2 id="dialog-title">Nueva incidencia</h2></div><button class="icon-button" id="close-dialog" type="button" aria-label="Cerrar">×</button></div>
         <div class="settings-help" id="merge-help" hidden></div>
-        <label for="title-input">Título</label>
-        <input id="title-input" name="titulo" maxlength="320" required placeholder="¿Qué ha ocurrido?" autocomplete="off">
-        <label for="description-input">Descripción <span class="optional">(opcional)</span></label>
-        <textarea id="description-input" name="descripcion" rows="4" maxlength="8000" placeholder="Añade contexto o próximos pasos…"></textarea>
+        <label class="field-label" for="title-input"><span>Título</span><span class="character-count" id="title-count" aria-live="off">0 / 160</span></label>
+        <input id="title-input" name="titulo" maxlength="320" aria-describedby="title-count" required placeholder="¿Qué ha ocurrido?" autocomplete="off">
+        <label class="field-label" for="description-input"><span>Descripción <span class="optional">(opcional)</span></span><span class="character-count" id="description-count" aria-live="off">0 / 4.000</span></label>
+        <textarea id="description-input" name="descripcion" rows="4" maxlength="8000" aria-describedby="description-count" placeholder="Añade contexto o próximos pasos…"></textarea>
         <label for="state-input">Estado</label>
         <select id="state-input" name="estado"><option value="abierta">Abierta</option><option value="en_curso">En curso</option><option value="cerrada">Cerrada</option></select>
         <p class="form-error" id="form-error" role="alert" hidden></p>

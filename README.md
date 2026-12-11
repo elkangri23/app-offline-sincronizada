@@ -183,6 +183,9 @@ las incidencias y la cola de cambios en IndexedDB, así que las ediciones se
 conservan al cerrar el navegador y se pueden hacer sin conexión. Al volver a
 abrir la página o recuperar la conexión, intenta sincronizar automáticamente.
 También se puede usar **Sincronizar ahora** para reintentar manualmente.
+El formulario muestra el recuento de caracteres del título y la descripción
+mientras escribes; cuenta caracteres Unicode y usa los mismos límites que la
+API: 160 para el título y 4 000 para la descripción.
 Si el servidor no responde, la app reintenta automáticamente cada vez más
 espaciado, hasta un minuto entre intentos. Los errores que requieren corregir
 un cambio pendiente se muestran para que no se repitan automáticamente.

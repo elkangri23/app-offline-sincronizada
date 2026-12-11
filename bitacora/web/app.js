@@ -78,7 +78,9 @@ const elementos = {
   form: document.querySelector("#issue-form"),
   dialogTitle: document.querySelector("#dialog-title"),
   titleInput: document.querySelector("#title-input"),
+  titleCount: document.querySelector("#title-count"),
   descriptionInput: document.querySelector("#description-input"),
+  descriptionCount: document.querySelector("#description-count"),
   stateInput: document.querySelector("#state-input"),
   formError: document.querySelector("#form-error"),
   saveButton: document.querySelector("#save-button"),
@@ -911,6 +913,12 @@ async function eliminarIncidencia(incidencia) {
   }
 }
 
+function actualizarContadorCaracteres(campo, contador, limite) {
+  const longitud = Array.from(campo.value).length;
+  contador.textContent = `${longitud.toLocaleString("es-ES")} / ${limite.toLocaleString("es-ES")}`;
+  contador.classList.toggle("is-over-limit", longitud > limite);
+}
+
 async function abrirFormulario(incidencia = null, duplicar = false) {
   fusionActiva = null;
   elementos.mergeHelp.hidden = true;
@@ -923,6 +931,8 @@ async function abrirFormulario(incidencia = null, duplicar = false) {
     : incidencia ? "Guardar cambios" : "Guardar incidencia";
   elementos.titleInput.value = incidencia?.titulo || "";
   elementos.descriptionInput.value = incidencia?.descripcion || "";
+  actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, 160);
+  actualizarContadorCaracteres(elementos.descriptionInput, elementos.descriptionCount, 4000);
   elementos.stateInput.value = incidencia?.estado || "abierta";
   elementos.formError.hidden = true;
   elementos.dialog.showModal();
@@ -950,7 +960,11 @@ async function abrirFusion(incidencia, conflicto) {
     for (const [etiqueta, aplicar] of opciones) {
       const boton = crear("button", "text-button", etiqueta);
       boton.type = "button";
-      boton.addEventListener("click", aplicar);
+      boton.addEventListener("click", () => {
+        aplicar();
+        actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, 160);
+        actualizarContadorCaracteres(elementos.descriptionInput, elementos.descriptionCount, 4000);
+      });
       acciones.append(boton);
     }
     elementos.mergeHelp.append(acciones);
@@ -1803,6 +1817,10 @@ elementos.serverUrlInput.addEventListener("input", () => {
   elementos.serverTestStatus.hidden = true;
 });
 elementos.storagePersistButton.addEventListener("click", protegerAlmacenamiento);
+elementos.titleInput.addEventListener("input", () =>
+  actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, 160));
+elementos.descriptionInput.addEventListener("input", () =>
+  actualizarContadorCaracteres(elementos.descriptionInput, elementos.descriptionCount, 4000));
 document.querySelector("#close-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#close-server-dialog").addEventListener("click", () => elementos.serverDialog.close());

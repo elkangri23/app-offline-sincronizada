@@ -247,8 +247,9 @@ página, los iconos de instalación y sus recursos se guardan en la caché del
 navegador para volver a abrir la interfaz sin conexión.
 Al actualizar esos recursos, se incrementa la versión de caché del service
 worker para que las instalaciones existentes reciban los archivos nuevos.
-Si una migración de IndexedDB queda bloqueada por otra pestaña con una versión
-anterior, Bitácora indica que la cierres y recargues la pestaña actual.
+Las pestañas de Bitácora cierran su conexión cuando otra inicia una migración
+de IndexedDB. Si una pestaña antigua no la libera, Bitácora indica que la cierres
+y recargues la pestaña actual.
 En navegadores compatibles aparecerá **Instalar app**; en los demás se puede
 usar la opción de instalación propia del navegador.
 

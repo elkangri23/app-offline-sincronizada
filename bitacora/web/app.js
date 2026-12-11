@@ -190,7 +190,16 @@ function abrirBaseDeDatos() {
         solicitud.result.close();
         return;
       }
-      resolve(solicitud.result);
+      const base = solicitud.result;
+      base.onversionchange = () => {
+        base.close();
+        if (db === base) {
+          db = null;
+          limpiarReintento(true);
+          actualizarEstado("error", "Otra pestaña está actualizando el almacenamiento local. Recarga Bitácora cuando termine.");
+        }
+      };
+      resolve(base);
     };
     solicitud.onerror = () => reject(solicitud.error);
   });

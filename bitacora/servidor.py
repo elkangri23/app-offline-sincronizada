@@ -119,7 +119,11 @@ class API(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.permitir_origen_tauri()
         self.end_headers()
-        self.wfile.write(datos)
+        try:
+            self.wfile.write(datos)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            # El cambio puede estar confirmado aunque el cliente ya no reciba la respuesta.
+            self.close_connection = True
 
     def do_GET(self):
         partes = urlsplit(self.path)

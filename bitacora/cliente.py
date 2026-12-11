@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import UUID, uuid4
 
@@ -273,7 +274,8 @@ def validar_respaldo_cli(datos):
 
     ordenes, operaciones = set(), set()
     for fila in datos["pendientes"]:
-        if not isinstance(fila, dict) or type(fila.get("orden")) is not int or fila["orden"] < 1:
+        if (not isinstance(fila, dict) or type(fila.get("orden")) is not int
+                or not 1 <= fila["orden"] < 2**63):
             raise ValueError("El respaldo contiene una cola de cambios inválida")
         cambio = fila.get("cambio")
         try:
@@ -466,6 +468,29 @@ def pedir(url, cambio=None):
         return leer_respuesta_json(respuesta)
 
 
+def normalizar_url_servidor(url):
+    error = "La URL debe ser un origen HTTP o HTTPS, sin credenciales, ruta, consulta ni fragmento"
+    if not isinstance(url, str):
+        raise ValueError(error)
+    url = url.strip()
+    if not url or any(caracter.isspace() or ord(caracter) < 32 for caracter in url):
+        raise ValueError(error)
+    try:
+        destino = urlsplit(url)
+        puerto = destino.port
+    except ValueError as causa:
+        raise ValueError(error) from causa
+    if (destino.scheme not in {"http", "https"} or not destino.hostname
+            or destino.username is not None or destino.password is not None
+            or "@" in destino.netloc or destino.netloc.endswith(":")
+            or "\\" in destino.netloc or "%" in destino.netloc
+            or destino.path not in {"", "/"} or destino.query or destino.fragment
+            or "?" in url or "#" in url
+            or (puerto is not None and not 1 <= puerto <= 65535)):
+        raise ValueError(error)
+    return f"{destino.scheme}://{destino.netloc}"
+
+
 def validar_incidencia_remota(incidencia):
     if not isinstance(incidencia, dict):
         raise ValueError("El servidor devolvió una incidencia inválida")
@@ -613,7 +638,7 @@ def sincronizar_eventos(db, url, cursor):
 
 
 def sincronizar(ruta, url):
-    url = url.rstrip("/")
+    url = normalizar_url_servidor(url)
     cursor_preparado = False
     cursor = None
     try:
@@ -712,7 +737,8 @@ def main():
     restaurar.add_argument("--confirmar", action="store_true", required=True,
                             help="confirma que se reemplazarán los datos locales")
     sync = comandos.add_parser("sincronizar")
-    sync.add_argument("--url", default="http://127.0.0.1:8000")
+    sync.add_argument("--url", default="http://127.0.0.1:8000",
+                      help="origen HTTP o HTTPS, sin credenciales ni ruta")
     args = parser.parse_args()
     try:
         if args.comando == "guardar":

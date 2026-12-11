@@ -89,6 +89,10 @@ def aplicar(ruta, cambio):
 
 
 class API(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
     def log_message(self, formato, *argumentos):
         # La aplicación de escritorio ejecuta el servidor sin una consola visible.
         if sys.stderr is not None:

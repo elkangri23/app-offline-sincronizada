@@ -74,6 +74,10 @@ python3 -m bitacora.cliente --db otro.sqlite sincronizar
 python3 -m bitacora.cliente --db otro.sqlite listar
 ```
 
+Para sincronizar con otro servidor, usa `sincronizar --url
+https://servidor:8000`. La URL debe ser un origen HTTP o HTTPS, sin credenciales,
+ruta, consulta ni fragmento.
+
 Para editar, repite `guardar` con `--id UUID` y los valores completos de la
 incidencia. Para eliminar una incidencia local y poner la operación en cola,
 usa `python3 -m bitacora.cliente --db ana.sqlite eliminar UUID`. La eliminación

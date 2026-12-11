@@ -2,7 +2,7 @@
 
 use std::{
     fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     net::{Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
     sync::Mutex,
@@ -14,6 +14,7 @@ use tauri::{AppHandle, Manager, RunEvent, State};
 use tauri_plugin_shell::{process::CommandChild, ShellExt};
 
 struct BackendState {
+    configuracion: Mutex<()>,
     url: Mutex<String>,
     proceso: Mutex<Option<CommandChild>>,
     compartir: Mutex<bool>,
@@ -26,6 +27,10 @@ struct BackendState {
 
 #[tauri::command]
 fn backend_url(backend: State<'_, BackendState>) -> Result<String, String> {
+    let _configuracion = backend
+        .configuracion
+        .lock()
+        .map_err(|_| "No se pudo leer la configuración del servidor.".to_string())?;
     backend
         .url
         .lock()
@@ -43,7 +48,8 @@ fn backend_startup_error(backend: State<'_, BackendState>) -> Result<Option<Stri
 }
 
 fn validar_url(valor: &str) -> Result<Option<String>, String> {
-    let valor = valor.trim().trim_end_matches('/');
+    let valor = valor.trim();
+    let valor = valor.strip_suffix('/').unwrap_or(valor);
     if valor.is_empty() {
         return Ok(None);
     }
@@ -123,7 +129,7 @@ fn consultar_servidor_local(ruta: &str) -> Option<(u16, String)> {
         return None;
     }
     let mut respuesta = Vec::new();
-    if conexion.take(4096).read_to_end(&mut respuesta).is_err() {
+    if conexion.take(64 * 1024).read_to_end(&mut respuesta).is_err() {
         return None;
     }
     let respuesta = String::from_utf8_lossy(&respuesta);
@@ -134,24 +140,77 @@ fn consultar_servidor_local(ruta: &str) -> Option<(u16, String)> {
 
 fn servicio_disponible() -> bool {
     match consultar_servidor_local("/salud") {
-        Some((200, cuerpo)) => {
-            cuerpo.contains("\"aplicacion\": \"bitacora\"")
-                || cuerpo.contains("\"aplicacion\":\"bitacora\"")
-        }
+        Some((200, cuerpo)) => serde_json::from_str::<serde_json::Value>(&cuerpo)
+            .is_ok_and(|salud| {
+                salud.get("aplicacion").and_then(serde_json::Value::as_str) == Some("bitacora")
+                    && salud.get("estado").and_then(serde_json::Value::as_str) == Some("ok")
+                    && salud.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+            }),
         Some((404, _)) => {
             let Some((200, cuerpo)) = consultar_servidor_local("/incidencias") else {
                 return false;
             };
-            let cuerpo = cuerpo.trim();
-            cuerpo == "[]" || (cuerpo.starts_with('[')
-                && cuerpo.contains("\"id\"")
-                && cuerpo.contains("\"titulo\"")
-                && cuerpo.contains("\"descripcion\"")
-                && cuerpo.contains("\"estado\"")
-                && cuerpo.contains("\"version\""))
+            incidencias_legacy_compatibles(&cuerpo)
         }
         _ => false,
     }
+}
+
+fn primer_objeto_array(cuerpo: &str) -> Option<&str> {
+    let contenido = cuerpo.trim().strip_prefix('[')?.trim_start();
+    if contenido == "]" {
+        return None;
+    }
+    let bytes = contenido.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut profundidad = 0usize;
+    let mut en_cadena = false;
+    let mut escape = false;
+    for (indice, byte) in bytes.iter().enumerate() {
+        if en_cadena {
+            if escape {
+                escape = false;
+            } else if *byte == b'\\' {
+                escape = true;
+            } else if *byte == b'"' {
+                en_cadena = false;
+            }
+            continue;
+        }
+        match *byte {
+            b'"' => en_cadena = true,
+            b'{' => profundidad += 1,
+            b'}' => {
+                profundidad -= 1;
+                if profundidad == 0 {
+                    return Some(&contenido[..=indice]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn incidencias_legacy_compatibles(cuerpo: &str) -> bool {
+    let Some(contenido) = cuerpo.trim().strip_prefix('[') else {
+        return false;
+    };
+    if contenido.trim() == "]" {
+        return true;
+    }
+    let Some(primera) = primer_objeto_array(cuerpo) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(primera).is_ok_and(|incidencia| {
+        incidencia.get("id").and_then(serde_json::Value::as_str).is_some()
+            && incidencia.get("titulo").and_then(serde_json::Value::as_str).is_some()
+            && incidencia.get("descripcion").and_then(serde_json::Value::as_str).is_some()
+            && incidencia.get("estado").and_then(serde_json::Value::as_str).is_some()
+            && incidencia.get("version").and_then(serde_json::Value::as_u64).is_some()
+    })
 }
 
 fn esperar_puerto(archivo: &Path) -> Option<Vec<String>> {
@@ -215,8 +274,10 @@ fn esperar_puerto_libre() -> bool {
     let direccion = SocketAddr::from(([127, 0, 0, 1], 8000));
     let limite = Instant::now() + Duration::from_secs(3);
     while Instant::now() < limite {
-        if TcpStream::connect_timeout(&direccion, Duration::from_millis(100)).is_err() {
-            return true;
+        match TcpStream::connect_timeout(&direccion, Duration::from_millis(100)) {
+            Err(error) if error.kind() == ErrorKind::ConnectionRefused => return true,
+            Err(error) if error.kind() == ErrorKind::AddrNotAvailable => return true,
+            _ => {}
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -232,7 +293,11 @@ fn estado_compartir(compartir: bool, direcciones: &[String]) -> String {
 }
 
 #[tauri::command]
-fn backend_lan_status(backend: State<'_, BackendState>) -> String {
+fn backend_lan_status(backend: State<'_, BackendState>) -> Result<String, String> {
+    let _configuracion = backend
+        .configuracion
+        .lock()
+        .map_err(|_| "No se pudo leer el estado de red.".to_string())?;
     let compartir = backend
         .compartir
         .lock()
@@ -243,7 +308,7 @@ fn backend_lan_status(backend: State<'_, BackendState>) -> String {
         .lock()
         .map(|valor| valor.clone())
         .unwrap_or_default();
-    estado_compartir(compartir, &direcciones)
+    Ok(estado_compartir(compartir, &direcciones))
 }
 
 #[tauri::command]
@@ -252,6 +317,10 @@ fn set_lan_sharing(
     app: AppHandle,
     backend: State<'_, BackendState>,
 ) -> Result<String, String> {
+    let _configuracion = backend
+        .configuracion
+        .lock()
+        .map_err(|_| "No se pudo actualizar la configuración del servidor.".to_string())?;
     let url = backend
         .url
         .lock()
@@ -325,15 +394,21 @@ fn set_backend_url(
     backend: State<'_, BackendState>,
 ) -> Result<String, String> {
     let seleccionada = validar_url(&url)?;
+    let _configuracion = backend
+        .configuracion
+        .lock()
+        .map_err(|_| "No se pudo actualizar la configuración del servidor.".to_string())?;
     if let Some(url) = seleccionada.filter(|url| !es_servidor_local(url)) {
-        fs::write(&backend.archivo_configuracion, &url).map_err(|error| error.to_string())?;
-        let mut proceso = backend
+        let mut proceso_local = backend
             .proceso
             .lock()
             .map_err(|_| "No se pudo actualizar el servidor.".to_string())?;
-        if let Some(proceso) = proceso.take() {
+        fs::write(&backend.archivo_configuracion, &url).map_err(|error| error.to_string())?;
+        if let Some(mut proceso) = proceso_local.take() {
             let _ = proceso.kill();
+            let _ = esperar_puerto_libre();
         }
+        drop(proceso_local);
         let _ = fs::remove_file(&backend.archivo_compartir);
         *backend
             .compartir
@@ -351,18 +426,24 @@ fn set_backend_url(
         return Ok(url);
     }
 
-    if backend.archivo_configuracion.exists() {
-        fs::remove_file(&backend.archivo_configuracion).map_err(|error| error.to_string())?;
-    }
-    let (url, nuevo_proceso, direcciones) = if servicio_disponible() {
-        ("http://127.0.0.1:8000".into(), None, Vec::new())
-    } else {
-        iniciar_servidor(&app, &backend.datos, "127.0.0.1")?
-    };
     let mut proceso = backend
         .proceso
         .lock()
         .map_err(|_| "No se pudo actualizar el servidor.".to_string())?;
+    let (url, mut nuevo_proceso, direcciones) = if servicio_disponible() {
+        ("http://127.0.0.1:8000".into(), None, Vec::new())
+    } else {
+        iniciar_servidor(&app, &backend.datos, "127.0.0.1")?
+    };
+    if backend.archivo_configuracion.exists() {
+        if let Err(error) = fs::remove_file(&backend.archivo_configuracion) {
+            if let Some(mut nuevo) = nuevo_proceso.take() {
+                let _ = nuevo.kill();
+                let _ = esperar_puerto_libre();
+            }
+            return Err(error.to_string());
+        }
+    }
     if let Some(nuevo) = nuevo_proceso {
         if let Some(anterior) = proceso.replace(nuevo) {
             let _ = anterior.kill();
@@ -423,6 +504,7 @@ fn main() {
                 }
             };
             app.manage(BackendState {
+                configuracion: Mutex::new(()),
                 url: Mutex::new(url),
                 proceso: Mutex::new(proceso),
                 compartir: Mutex::new(compartir),

@@ -311,8 +311,7 @@ fn iniciar_servidor(
     tauri::async_runtime::spawn(async move { while eventos.recv().await.is_some() {} });
 
     let Some(direcciones_lan) = esperar_puerto(&archivo_puerto) else {
-        let error_limpieza = detener_servidor_local(&mut proceso).err();
-        let conservar_proceso = error_limpieza.is_some();
+        let error_limpieza = detener_servidor_local(proceso).err();
         let mensaje = error_limpieza.map_or_else(
             || "El servidor local no pudo iniciar en el puerto 8000.".to_string(),
             |error| {
@@ -323,7 +322,7 @@ fn iniciar_servidor(
         );
         return Err(ErrorInicioServidor {
             mensaje,
-            proceso: conservar_proceso.then_some(proceso),
+            proceso: None,
         });
     };
     Ok((url, Some(proceso), direcciones_lan))
@@ -343,7 +342,7 @@ fn esperar_puerto_libre() -> bool {
     false
 }
 
-fn detener_servidor_local(proceso: &mut CommandChild) -> Result<(), String> {
+fn detener_servidor_local(proceso: CommandChild) -> Result<(), String> {
     let error_detencion = proceso.kill().err();
     if esperar_puerto_libre() {
         return Ok(());
@@ -354,9 +353,9 @@ fn detener_servidor_local(proceso: &mut CommandChild) -> Result<(), String> {
     ))
 }
 
-fn detener_procesos(procesos: &mut [CommandChild]) -> Option<String> {
+fn detener_procesos(procesos: &mut Vec<CommandChild>) -> Option<String> {
     let errores = procesos
-        .iter_mut()
+        .drain(..)
         .filter_map(|proceso| proceso.kill().err().map(|error| error.to_string()))
         .collect::<Vec<_>>();
     (!errores.is_empty()).then(|| errores.join("; "))
@@ -510,7 +509,7 @@ fn set_lan_sharing(
         return Err(error.to_string());
     }
 
-    let error_detencion = detener_procesos(procesos.as_mut_slice());
+    let error_detencion = detener_procesos(&mut procesos);
     if !esperar_puerto_libre() {
         let detalle_detencion = error_detencion.unwrap_or_else(|| {
             "el proceso no liberó el puerto 8000 tras la solicitud de cierre".to_string()
@@ -534,7 +533,7 @@ fn set_lan_sharing(
             let error_persistencia =
                 desactivar_compartir_persistente(&backend.archivo_compartir).err();
             if let Some(proceso) = error.proceso {
-                *backend
+                backend
                     .procesos
                     .lock()
                     .map_err(|_| "No se pudo guardar el proceso del servidor.".to_string())?
@@ -614,7 +613,7 @@ fn set_backend_url(
             });
         }
         if !procesos_locales.is_empty() {
-            let error_detencion = detener_procesos(procesos_locales.as_mut_slice());
+            let error_detencion = detener_procesos(&mut procesos_locales);
             if !esperar_puerto_libre() {
                 let detalle_detencion = error_detencion.unwrap_or_else(|| {
                     "el proceso no liberó el puerto 8000 tras la solicitud de cierre".to_string()
@@ -660,12 +659,9 @@ fn set_backend_url(
     };
     if proceso.is_empty() {
         if let Err(error) = fs::write(&backend.archivo_compartir, "0") {
-            let error_limpieza = nuevos_procesos.take().and_then(|mut nuevo| {
-                detener_servidor_local(&mut nuevo).err().map(|error| {
-                    proceso.push(nuevo);
-                    error
-                })
-            });
+            let error_limpieza = nuevos_procesos
+                .take()
+                .and_then(|nuevo| detener_servidor_local(nuevo).err());
             return Err(error_limpieza.map_or_else(
                 || error.to_string(),
                 |limpieza| format!("{error}. No se pudo limpiar el servidor iniciado: {limpieza}"),
@@ -674,12 +670,9 @@ fn set_backend_url(
     }
     if backend.archivo_configuracion.exists() {
         if let Err(error) = fs::remove_file(&backend.archivo_configuracion) {
-            let error_limpieza = nuevos_procesos.take().and_then(|mut nuevo| {
-                detener_servidor_local(&mut nuevo).err().map(|error| {
-                    proceso.push(nuevo);
-                    error
-                })
-            });
+            let error_limpieza = nuevos_procesos
+                .take()
+                .and_then(|nuevo| detener_servidor_local(nuevo).err());
             return Err(error_limpieza.map_or_else(
                 || error.to_string(),
                 |limpieza| format!("{error}. No se pudo limpiar el servidor iniciado: {limpieza}"),
@@ -777,7 +770,7 @@ fn main() {
         if let RunEvent::Exit = evento {
             if let Some(backend) = app.try_state::<BackendState>() {
                 if let Ok(mut procesos) = backend.procesos.lock() {
-                    for mut hijo in procesos.drain(..) {
+                    for hijo in procesos.drain(..) {
                         let _ = hijo.kill();
                     }
                 }

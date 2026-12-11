@@ -65,9 +65,11 @@ class SincronizacionTest(unittest.TestCase):
             self.assertEqual(len(persistido["pendientes"]), 1)
 
         with servir(self.servidor, puerto, PerderPrimeraConfirmacion) as url:
-            self.assertEqual(self.cli("sincronizar", "--url", url)["estado"], "sin conexión")
+            # El primer POST se aplica en el servidor pero se pierde su respuesta.
+            # El reintento repite la operación idempotente y confirma la cola local.
+            self.assertEqual(self.cli("sincronizar", "--url", url)["estado"], "sincronizado")
             self.assertEqual(pedir(url + "/incidencias"), [original])
-            self.assertEqual(self.cli("listar"), persistido)
+            self.assertEqual(self.cli("listar"), {"incidencias": [original], "pendientes": []})
 
         with servir(self.servidor, puerto) as url:
             for _ in range(2):

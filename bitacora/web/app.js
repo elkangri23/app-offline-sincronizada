@@ -170,6 +170,7 @@ function sincronizarPorAccion() {
 function abrirBaseDeDatos() {
   return new Promise((resolve, reject) => {
     const solicitud = indexedDB.open(DB_NAME, DB_VERSION);
+    let bloqueada = false;
     solicitud.onupgradeneeded = () => {
       const base = solicitud.result;
       if (!base.objectStoreNames.contains("incidencias")) {
@@ -180,7 +181,17 @@ function abrirBaseDeDatos() {
       }
       if (!base.objectStoreNames.contains("meta")) base.createObjectStore("meta");
     };
-    solicitud.onsuccess = () => resolve(solicitud.result);
+    solicitud.onblocked = () => {
+      bloqueada = true;
+      reject(new Error("Otra pestaña de Bitácora está usando una versión anterior del almacenamiento. Ciérrala y recarga esta pestaña para continuar."));
+    };
+    solicitud.onsuccess = () => {
+      if (bloqueada) {
+        solicitud.result.close();
+        return;
+      }
+      resolve(solicitud.result);
+    };
     solicitud.onerror = () => reject(solicitud.error);
   });
 }

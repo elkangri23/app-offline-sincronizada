@@ -31,12 +31,17 @@ function borrarPreferencia(clave) {
 
 const DB_NAME = "bitacora-local";
 const MAX_TIMEOUT_MS = 2_147_000_000;
+const VERSION_API = 1;
 const DB_VERSION = 2;
 const CURSOR_KEY = "cursor-servidor";
 const LAST_SYNC_KEY = "ultimo-contacto";
 const MENSAJE_PESTANAS_KEY = "bitacora-mensaje-pestanas";
 const SYNC_LOCK_NAME = "bitacora-sincronizacion";
 const TIMEOUT_PETICION_MS = 10_000;
+const MAX_TITULO_CARACTERES = 160;
+const MAX_DESCRIPCION_CARACTERES = 4_000;
+const INTERVALO_ACTUALIZACION_REMOTA_MS = 30_000;
+const INTERVALO_ACTUALIZACION_LEGACY_MS = 120_000;
 let API_BASE = (
   leerPreferencia("bitacora-servidor")
   ?? (window.__TAURI__ || location.hostname === "tauri.localhost" || location.protocol === "tauri:"
@@ -50,12 +55,20 @@ const elementos = {
   connectionLabel: document.querySelector("#connection-label"),
   syncTitle: document.querySelector("#sync-title"),
   syncDetail: document.querySelector("#sync-detail"),
+  syncDiagnostics: document.querySelector("#sync-diagnostics"),
+  syncDiagnosticsText: document.querySelector("#sync-diagnostics-text"),
+  copyDiagnosticsButton: document.querySelector("#copy-diagnostics-button"),
+  diagnosticsCopyStatus: document.querySelector("#diagnostics-copy-status"),
+  retryLocalServerButton: document.querySelector("#retry-local-server-button"),
   syncProgress: document.querySelector("#sync-progress"),
   syncButton: document.querySelector("#sync-button"),
   importButton: document.querySelector("#import-button"),
   importFile: document.querySelector("#import-file"),
   exportButton: document.querySelector("#export-button"),
   installButton: document.querySelector("#install-button"),
+  updateNotice: document.querySelector("#update-notice"),
+  dismissUpdateButton: document.querySelector("#dismiss-update-button"),
+  reloadAppButton: document.querySelector("#reload-app-button"),
   exportStatus: document.querySelector("#export-status"),
   issueList: document.querySelector("#issue-list"),
   issueCount: document.querySelector("#issue-count"),
@@ -114,10 +127,11 @@ function conectarCanalActualizaciones() {
 }
 conectarCanalActualizaciones();
 
-function notificarPestanas(tipo) {
+function notificarPestanas(tipo, detalles = {}) {
+  const mensaje = { tipo, ...detalles };
   if (canalActualizaciones) {
     try {
-      canalActualizaciones.postMessage(tipo);
+      canalActualizaciones.postMessage(mensaje);
       return;
     } catch {
       canalActualizaciones = null;
@@ -125,7 +139,7 @@ function notificarPestanas(tipo) {
   }
   try {
     localStorage.setItem(MENSAJE_PESTANAS_KEY, JSON.stringify({
-      tipo,
+      ...mensaje,
       marca: `${Date.now()}-${Math.random()}`,
     }));
   } catch {
@@ -133,12 +147,19 @@ function notificarPestanas(tipo) {
   }
 }
 let syncInProgress = false;
+let sincronizacionEnCola = false;
+let sincronizacionPausadaPorError = false;
+let incidenciaPausadaPorError = null;
 let serverChangeInProgress = false;
 let editingId = null;
 let fusionActiva = null;
 let reintentosFallidos = 0;
 let temporizadorReintento = null;
+let temporizadorCuentaReintento = null;
+let temporizadorActualizacionRemota = null;
+let reintentoProgramadoHasta = 0;
 let reintentoServidorHasta = 0;
+let soporteEventosIncrementales = null;
 
 function crearUuid() {
   if (typeof crypto.randomUUID === "function") return crypto.randomUUID();
@@ -154,12 +175,45 @@ function crearUuid() {
 
 function limpiarReintento(reiniciar = false) {
   if (temporizadorReintento !== null) window.clearTimeout(temporizadorReintento);
+  if (temporizadorCuentaReintento !== null) window.clearInterval(temporizadorCuentaReintento);
   temporizadorReintento = null;
+  temporizadorCuentaReintento = null;
+  reintentoProgramadoHasta = 0;
   if (reiniciar) reintentosFallidos = 0;
 }
 
+function actualizarCuentaReintento() {
+  const segundos = Math.max(0, Math.ceil((reintentoProgramadoHasta - Date.now()) / 1_000));
+  elementos.syncDetail.textContent = `Próximo intento automático en ${segundos} ${segundos === 1 ? "segundo" : "segundos"}. Tus cambios siguen guardados en este dispositivo.`;
+}
+
+function detenerActualizacionRemota() {
+  if (temporizadorActualizacionRemota !== null) {
+    window.clearTimeout(temporizadorActualizacionRemota);
+  }
+  temporizadorActualizacionRemota = null;
+}
+
+function programarActualizacionRemota() {
+  detenerActualizacionRemota();
+  if (servidorLocalPendienteDeInicio() || document.visibilityState !== "visible" || !navigator.onLine
+    || sincronizacionPausadaPorError) return;
+  const intervalo = soporteEventosIncrementales === false
+    ? INTERVALO_ACTUALIZACION_LEGACY_MS
+    : INTERVALO_ACTUALIZACION_REMOTA_MS;
+  const demora = Math.round(intervalo * (0.8 + Math.random() * 0.4));
+  temporizadorActualizacionRemota = window.setTimeout(() => {
+    temporizadorActualizacionRemota = null;
+    if (navigator.onLine && !syncInProgress && !sincronizacionEnCola
+      && !serverChangeInProgress && temporizadorReintento === null) {
+      sincronizar();
+    }
+    programarActualizacionRemota();
+  }, demora);
+}
+
 function programarReintento(esperaMinima = 0) {
-  if (!navigator.onLine || temporizadorReintento !== null) return;
+  if (servidorLocalPendienteDeInicio() || !navigator.onLine || temporizadorReintento !== null) return;
   const demoraBase = Math.max(
     esperaMinima,
     Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6))),
@@ -170,10 +224,14 @@ function programarReintento(esperaMinima = 0) {
     Math.max(esperaMinima, Math.round(demoraBase * (0.8 + Math.random() * 0.4))),
   );
   reintentosFallidos += 1;
-  const segundos = Math.ceil(demora / 1_000);
-  elementos.syncDetail.textContent = `Próximo intento automático en ${segundos} ${segundos === 1 ? "segundo" : "segundos"}. Tus cambios siguen guardados en este dispositivo.`;
+  reintentoProgramadoHasta = Date.now() + demora;
+  actualizarCuentaReintento();
+  temporizadorCuentaReintento = window.setInterval(actualizarCuentaReintento, 1_000);
   temporizadorReintento = window.setTimeout(() => {
     temporizadorReintento = null;
+    if (temporizadorCuentaReintento !== null) window.clearInterval(temporizadorCuentaReintento);
+    temporizadorCuentaReintento = null;
+    reintentoProgramadoHasta = 0;
     const esperaServidor = reintentoServidorHasta - Date.now();
     if (esperaServidor > 0) {
       programarReintento(esperaServidor);
@@ -201,10 +259,27 @@ function crearErrorHttp(respuesta, mensaje) {
 function sincronizarPorAccion() {
   limpiarReintento(true);
   reintentoServidorHasta = 0;
-  sincronizar();
+  sincronizacionPausadaPorError = false;
+  incidenciaPausadaPorError = null;
+  return sincronizar();
+}
+
+function sincronizarTrasCambioLocal(incidenciaId = null, sustituyeTodo = false) {
+  if (sincronizacionPausadaPorError && !sustituyeTodo
+    && (incidenciaPausadaPorError === null || incidenciaId !== incidenciaPausadaPorError)) {
+    return;
+  }
+  sincronizacionPausadaPorError = false;
+  incidenciaPausadaPorError = null;
+  return sincronizar();
+}
+
+function servidorLocalPendienteDeInicio() {
+  return Boolean(window.__TAURI__?.core?.invoke) && API_BASE.endsWith(":0");
 }
 
 function sincronizarAutomaticamente() {
+  if (servidorLocalPendienteDeInicio() || sincronizacionPausadaPorError) return;
   const esperaServidor = reintentoServidorHasta - Date.now();
   if (esperaServidor > 0) {
     programarReintento(esperaServidor);
@@ -339,9 +414,9 @@ function validarIncidenciaRespaldo(incidencia, contexto) {
   if (!incidencia || typeof incidencia !== "object" || Array.isArray(incidencia)
     || !uuid.test(incidencia.id || "")
     || typeof incidencia.titulo !== "string" || !incidencia.titulo.trim()
-    || Array.from(incidencia.titulo).length > 160
+    || Array.from(incidencia.titulo).length > MAX_TITULO_CARACTERES
     || typeof incidencia.descripcion !== "string"
-    || Array.from(incidencia.descripcion).length > 4000
+    || Array.from(incidencia.descripcion).length > MAX_DESCRIPCION_CARACTERES
     || !Object.hasOwn(ESTADOS, incidencia.estado)
     || !Number.isSafeInteger(incidencia.version) || incidencia.version < 0
     || (incidencia.actualizada !== undefined && !Number.isFinite(incidencia.actualizada))
@@ -462,9 +537,9 @@ function validarRespaldo(datos) {
     const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     if (!uuid.test(cambio.id || "") || !uuid.test(cambio.operacion || "")
       || typeof cambio.titulo !== "string" || !cambio.titulo.trim()
-      || Array.from(cambio.titulo).length > 160
+      || Array.from(cambio.titulo).length > MAX_TITULO_CARACTERES
       || typeof cambio.descripcion !== "string"
-      || Array.from(cambio.descripcion).length > 4000
+      || Array.from(cambio.descripcion).length > MAX_DESCRIPCION_CARACTERES
       || !Object.hasOwn(ESTADOS, cambio.estado)
       || !Number.isSafeInteger(cambio.version_base) || cambio.version_base < 0
       || cambio.version_base >= Number.MAX_SAFE_INTEGER
@@ -537,8 +612,8 @@ async function importarRespaldo(archivo) {
     await mostrarUltimoContacto();
     elementos.exportStatus.textContent = `Copia restaurada: ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones.`;
     elementos.exportStatus.hidden = false;
-    await dibujar(true);
-    sincronizar();
+    await dibujar(true, null, true);
+    sincronizarTrasCambioLocal(null, true);
   } catch (error) {
     elementos.exportStatus.textContent = error.message || "No se pudo restaurar la copia.";
     elementos.exportStatus.hidden = false;
@@ -645,6 +720,48 @@ async function copiarEnlaceIncidencia(id) {
   }
 }
 
+async function copiarDiagnosticoArranque() {
+  const diagnostico = elementos.syncDiagnosticsText.textContent;
+  try {
+    if (!navigator.clipboard?.writeText) throw new Error("El portapapeles no está disponible.");
+    await navigator.clipboard.writeText(diagnostico);
+    elementos.diagnosticsCopyStatus.textContent = "Diagnóstico copiado.";
+  } catch {
+    window.prompt("Copia el diagnóstico técnico:", diagnostico);
+  }
+}
+
+async function reintentarServidorLocal() {
+  if (!window.__TAURI__?.core?.invoke) return;
+  if (syncInProgress || sincronizacionEnCola || serverChangeInProgress) {
+    elementos.syncDetail.textContent = "Espera a que termine la operación actual antes de reintentar.";
+    return;
+  }
+  elementos.retryLocalServerButton.disabled = true;
+  elementos.syncButton.disabled = true;
+  serverChangeInProgress = true;
+  actualizarEstado("syncing", "Intentando iniciar el servidor local…");
+  try {
+    const iniciarServidor = () => window.__TAURI__.core.invoke("set_backend_url", { url: "" });
+    API_BASE = navigator.locks?.request
+      ? await navigator.locks.request(SYNC_LOCK_NAME, iniciarServidor)
+      : await iniciarServidor();
+    serverChangeInProgress = false;
+    elementos.syncDiagnostics.hidden = true;
+    await refrescarCompartirRed();
+    await sincronizarPorAccion();
+  } catch (error) {
+    elementos.syncDiagnosticsText.textContent = error.message || "No se pudo iniciar el servidor local.";
+    elementos.syncDiagnostics.hidden = false;
+    elementos.retryLocalServerButton.hidden = false;
+    actualizarEstado("startup-error", "No se pudo iniciar el servidor local. Consulta los detalles técnicos.");
+  } finally {
+    serverChangeInProgress = false;
+    elementos.retryLocalServerButton.disabled = false;
+    if (!syncInProgress) elementos.syncButton.disabled = servidorLocalPendienteDeInicio();
+  }
+}
+
 function actualizarBusquedaEnUrl() {
   const url = new URL(location.href);
   const consulta = elementos.searchInput.value.trim();
@@ -658,6 +775,19 @@ function fechaLocalDeArchivo(fecha = new Date()) {
   const mes = String(fecha.getMonth() + 1).padStart(2, "0");
   const dia = String(fecha.getDate()).padStart(2, "0");
   return `${anio}-${mes}-${dia}`;
+}
+
+function actualizarContadorCaracteres(entrada, contador, maximo) {
+  const cantidad = Array.from(entrada.value.trim()).length;
+  contador.textContent = `${cantidad.toLocaleString("es-ES")} / ${maximo.toLocaleString("es-ES")}`;
+  contador.classList.toggle("is-over-limit", cantidad > maximo);
+}
+
+function actualizarContadoresFormulario() {
+  actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, MAX_TITULO_CARACTERES);
+  actualizarContadorCaracteres(
+    elementos.descriptionInput, elementos.descriptionCount, MAX_DESCRIPCION_CARACTERES,
+  );
 }
 
 function normalizarBaseServidor(valor) {
@@ -735,7 +865,7 @@ async function exportarCsv() {
   }
 }
 
-async function dibujar(notificarOtrasPestanas = false) {
+async function dibujar(notificarOtrasPestanas = false, incidenciaId = null, sustituyeTodo = false) {
   const [filasIncidencias, pendientes] = await Promise.all([
     leerTodo("incidencias"),
     leerTodo("pendientes"),
@@ -791,7 +921,9 @@ async function dibujar(notificarOtrasPestanas = false) {
   for (const incidencia of visibles.slice(0, limiteIncidenciasVisibles)) {
     elementos.issueList.append(crearTarjeta(incidencia, pendientesPorId.get(incidencia.id) || []));
   }
-  if (notificarOtrasPestanas) notificarPestanas("actualizar");
+  if (notificarOtrasPestanas) {
+    notificarPestanas("actualizar", { incidenciaId, sustituyeTodo });
+  }
 }
 
 function crearTarjeta(incidencia, cambios) {
@@ -906,17 +1038,11 @@ async function eliminarIncidencia(incidencia) {
     incidencias.put({ ...actual, eliminando: true, version: versionSiguiente(cambio.version_base), actualizada: Date.now() });
     pendientes.add({ cambio, conflicto: null });
     await terminado;
-    await dibujar(true);
-    sincronizar();
+    await dibujar(true, incidencia.id);
+    sincronizarTrasCambioLocal(incidencia.id);
   } catch (error) {
     actualizarEstado("offline", error.message || "No se pudo preparar la eliminación.");
   }
-}
-
-function actualizarContadorCaracteres(campo, contador, limite) {
-  const longitud = Array.from(campo.value).length;
-  contador.textContent = `${longitud.toLocaleString("es-ES")} / ${limite.toLocaleString("es-ES")}`;
-  contador.classList.toggle("is-over-limit", longitud > limite);
 }
 
 async function abrirFormulario(incidencia = null, duplicar = false) {
@@ -931,8 +1057,7 @@ async function abrirFormulario(incidencia = null, duplicar = false) {
     : incidencia ? "Guardar cambios" : "Guardar incidencia";
   elementos.titleInput.value = incidencia?.titulo || "";
   elementos.descriptionInput.value = incidencia?.descripcion || "";
-  actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, 160);
-  actualizarContadorCaracteres(elementos.descriptionInput, elementos.descriptionCount, 4000);
+  actualizarContadoresFormulario();
   elementos.stateInput.value = incidencia?.estado || "abierta";
   elementos.formError.hidden = true;
   elementos.dialog.showModal();
@@ -962,8 +1087,7 @@ async function abrirFusion(incidencia, conflicto) {
       boton.type = "button";
       boton.addEventListener("click", () => {
         aplicar();
-        actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, 160);
-        actualizarContadorCaracteres(elementos.descriptionInput, elementos.descriptionCount, 4000);
+        actualizarContadoresFormulario();
       });
       acciones.append(boton);
     }
@@ -974,7 +1098,7 @@ async function abrirFusion(incidencia, conflicto) {
 }
 
 function abrirConfiguracionServidor() {
-  elementos.serverUrlInput.value = API_BASE;
+  elementos.serverUrlInput.value = API_BASE.endsWith(":0") ? "" : API_BASE;
   elementos.serverError.hidden = true;
   elementos.serverTestStatus.hidden = true;
   elementos.serverDialog.showModal();
@@ -1029,6 +1153,18 @@ function normalizarUrlServidor(entrada) {
     || (destino.pathname !== "/" && destino.pathname !== "")) {
     throw new Error("Introduce una dirección HTTP o HTTPS sin ruta adicional.");
   }
+  const host = destino.hostname.replace(/^\[|\]$/g, "");
+  const nombreHost = host.endsWith(".") ? host.slice(0, -1) : host;
+  const etiquetasHost = nombreHost.split(".");
+  const nombreHostValido = nombreHost.length <= 253 && etiquetasHost.every((etiqueta) =>
+    etiqueta.length >= 1 && etiqueta.length <= 63
+    && /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(etiqueta));
+  if (!host.includes(":") && !nombreHostValido) {
+    throw new Error("Introduce un nombre de host válido, sin espacios ni caracteres especiales.");
+  }
+  if (destino.port === "0") {
+    throw new Error("El puerto debe estar entre 1 y 65535.");
+  }
   return destino.origin;
 }
 
@@ -1051,10 +1187,28 @@ async function probarConexionServidor() {
     }
     const base = url || (tauri ? "http://127.0.0.1:8000" : location.origin);
     const { respuesta, cuerpo } = await pedirJson(`${base}/salud`);
-    if (!respuesta.ok || cuerpo.aplicacion !== "bitacora" || cuerpo.estado !== "ok") {
-      elementos.serverTestStatus.textContent = respuesta.status === 404
-        ? "El servidor responde, pero no ofrece el endpoint de salud de Bitácora."
-        : `La dirección respondió, pero no se identificó un servidor de Bitácora (HTTP ${respuesta.status}).`;
+    if (respuesta.status === 404) {
+      const { respuesta: respuestaLegacy, cuerpo: incidencias } = await pedirJson(`${base}/incidencias`);
+      if (!respuestaLegacy.ok) {
+        elementos.serverTestStatus.textContent = "El servidor responde, pero no ofrece los endpoints compatibles de Bitácora.";
+        return;
+      }
+      try {
+        validarInstantaneaRemota(incidencias);
+      } catch {
+        elementos.serverTestStatus.textContent = "El servidor responde, pero la lista no tiene el formato esperado por Bitácora.";
+        return;
+      }
+      elementos.serverTestStatus.textContent = `Conexión correcta con Bitácora (API anterior, ${incidencias.length} incidencias). La lista se consultará cada dos minutos.`;
+      return;
+    }
+    if (!respuesta.ok || cuerpo?.aplicacion !== "bitacora" || cuerpo?.estado !== "ok"
+      || !Number.isSafeInteger(cuerpo?.version)) {
+      elementos.serverTestStatus.textContent = `La dirección respondió, pero no se identificó un servidor de Bitácora (HTTP ${respuesta.status}).`;
+      return;
+    }
+    if (cuerpo.version !== VERSION_API) {
+      elementos.serverTestStatus.textContent = `El servidor usa la API v${cuerpo.version}, incompatible con esta versión de Bitácora (v${VERSION_API}).`;
       return;
     }
     elementos.serverTestStatus.textContent = `Conexión correcta con Bitácora (API v${cuerpo.version}).`;
@@ -1143,7 +1297,7 @@ async function guardarConfiguracionServidor(evento) {
     if (resultado.cancelado) return;
     elementos.serverDialog.close();
     await refrescarCompartirRed();
-    await sincronizar();
+    await sincronizarPorAccion();
     if (!resultado.preferenciaGuardada) {
       elementos.exportStatus.textContent = "El servidor queda seleccionado en esta sesión; el navegador no permitió guardar la preferencia.";
       elementos.exportStatus.hidden = false;
@@ -1166,14 +1320,14 @@ async function guardarFormulario(evento) {
     elementos.titleInput.focus();
     return;
   }
-  if (Array.from(titulo).length > 160) {
-    elementos.formError.textContent = "El título no puede superar 160 caracteres.";
+  if (Array.from(titulo).length > MAX_TITULO_CARACTERES) {
+    elementos.formError.textContent = `El título no puede superar ${MAX_TITULO_CARACTERES} caracteres.`;
     elementos.formError.hidden = false;
     elementos.titleInput.focus();
     return;
   }
-  if (Array.from(descripcion).length > 4000) {
-    elementos.formError.textContent = "La descripción no puede superar 4 000 caracteres.";
+  if (Array.from(descripcion).length > MAX_DESCRIPCION_CARACTERES) {
+    elementos.formError.textContent = `La descripción no puede superar ${MAX_DESCRIPCION_CARACTERES.toLocaleString("es-ES")} caracteres.`;
     elementos.formError.hidden = false;
     elementos.descriptionInput.focus();
     return;
@@ -1214,8 +1368,8 @@ async function guardarFormulario(evento) {
     pendientes.add({ cambio, conflicto: null });
     await terminado;
     elementos.dialog.close();
-    await dibujar(true);
-    sincronizar();
+    await dibujar(true, id);
+    sincronizarTrasCambioLocal(id);
   } catch (error) {
     elementos.formError.textContent = error.message || "No se pudo guardar la incidencia.";
     elementos.formError.hidden = false;
@@ -1260,8 +1414,8 @@ async function guardarFusion(titulo) {
   fusionActiva = null;
   elementos.mergeHelp.hidden = true;
   elementos.dialog.close();
-  await dibujar(true);
-  sincronizar();
+  await dibujar(true, editingId);
+  sincronizarTrasCambioLocal(editingId);
 }
 
 async function resolverConflicto(id, opcion, conflicto) {
@@ -1284,8 +1438,8 @@ async function resolverConflicto(id, opcion, conflicto) {
       for (const fila of relacionadas) pendientes.delete(fila.orden);
       incidencias.delete(id);
       await terminado;
-      await dibujar(true);
-      sincronizar();
+      await dibujar(true, id);
+      sincronizarTrasCambioLocal(id);
       return;
     }
     if (!local) throw new Error("No existe una versión local que se pueda conservar.");
@@ -1301,8 +1455,8 @@ async function resolverConflicto(id, opcion, conflicto) {
   }
 
   await terminado;
-  await dibujar(true);
-  sincronizar();
+  await dibujar(true, id);
+  sincronizarTrasCambioLocal(id);
 }
 
 async function pedirJson(url, opciones = {}) {
@@ -1345,6 +1499,7 @@ async function guardarConfirmacion(confirmada, filaEnviada) {
   if (confirmada.eliminada) {
     incidencias.delete(confirmada.id);
     await terminado;
+    notificarPestanas("actualizar", { incidenciaId: confirmada.id });
     return true;
   }
   const colaRestante = (await solicitud(pendientes.getAll()))
@@ -1356,6 +1511,7 @@ async function guardarConfirmacion(confirmada, filaEnviada) {
     incidencias.put({ ...confirmada, actualizada: actual?.actualizada || Date.now() });
   }
   await terminado;
+  notificarPestanas("actualizar", { incidenciaId: confirmada.id });
   return true;
 }
 
@@ -1393,6 +1549,7 @@ async function guardarCursor(cursor) {
 }
 
 async function reiniciarCursorServidor() {
+  soporteEventosIncrementales = null;
   const tx = db.transaction("meta", "readwrite");
   const terminado = transaccionTerminada(tx);
   const meta = tx.objectStore("meta");
@@ -1437,7 +1594,31 @@ async function guardarUltimoContacto() {
 
 async function tomarInstantaneaBase() {
   const { respuesta: respuestaCursor, cuerpo: estado } = await pedirJson(`${API_BASE}/eventos?solo_cursor=1`);
-  if (respuestaCursor.status === 404) ret…228 tokens truncated…nst cola = await solicitud(pendientes.getAll());
+  if (respuestaCursor.status === 404) {
+    soporteEventosIncrementales = false;
+    return null;
+  }
+  if (!respuestaCursor.ok) {
+    throw crearErrorHttp(respuestaCursor, estado?.error || "No se pudo leer el cursor de sincronización.");
+  }
+  if (!estado || !Number.isSafeInteger(estado.cursor) || estado.cursor < 0) {
+    throw new Error("El servidor devolvió un cursor de sincronización inválido.");
+  }
+  soporteEventosIncrementales = true;
+  const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+  if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
+  await guardarInstantanea(cuerpo);
+  await guardarCursor(estado.cursor);
+  return estado.cursor;
+}
+
+async function guardarEventos(eventos, cursor) {
+  const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
+  const terminado = transaccionTerminada(tx);
+  const incidencias = tx.objectStore("incidencias");
+  const pendientes = tx.objectStore("pendientes");
+  const meta = tx.objectStore("meta");
+  const cola = await solicitud(pendientes.getAll());
   const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
   for (const evento of eventos) {
     if (idsConCambios.has(evento.id)) continue;
@@ -1456,7 +1637,11 @@ async function sincronizarEventos(cursor) {
   let reiniciado = false;
   while (true) {
     const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/eventos?desde=${desde}&limite=500`);
-    if (respuesta.status === 404) return null;
+    if (respuesta.status === 404) {
+      soporteEventosIncrementales = false;
+      return null;
+    }
+    soporteEventosIncrementales = true;
     if (respuesta.status === 409 && cuerpo?.error === "cursor_fuera_de_rango") {
       if (!reiniciado) {
         const base = await tomarInstantaneaBase();
@@ -1511,8 +1696,15 @@ async function sincronizarEventos(cursor) {
 }
 
 function actualizarEstado(estado, detalle = "") {
+  if (estado !== "startup-error") elementos.syncDiagnostics.hidden = true;
   elementos.connection.classList.remove("online", "offline", "error");
-  if (estado === "online") {
+  if (estado === "startup-error") {
+    elementos.syncButton.disabled = true;
+    elementos.connection.classList.add("error");
+    elementos.connectionLabel.textContent = "Error del servidor local";
+    elementos.syncTitle.textContent = "No se pudo iniciar el servidor local";
+    elementos.syncDetail.textContent = detalle || "Revisa los detalles técnicos o selecciona otro servidor.";
+  } else if (estado === "online") {
     elementos.connection.classList.add("online");
     elementos.connectionLabel.textContent = "Servidor conectado";
     elementos.syncTitle.textContent = "Todo está sincronizado";
@@ -1521,6 +1713,10 @@ function actualizarEstado(estado, detalle = "") {
     elementos.connectionLabel.textContent = "Sincronizando";
     elementos.syncTitle.textContent = "Sincronizando cambios…";
     elementos.syncDetail.textContent = detalle || "Tus incidencias siguen disponibles en este dispositivo.";
+  } else if (estado === "waiting") {
+    elementos.connectionLabel.textContent = "Esperando sincronización";
+    elementos.syncTitle.textContent = "Esperando a otra pestaña…";
+    elementos.syncDetail.textContent = detalle || "La sincronización empezará cuando se libere el turno.";
   } else if (estado === "recovering") {
     elementos.connection.classList.add("online");
     elementos.connectionLabel.textContent = "Recuperando cambios";
@@ -1534,8 +1730,8 @@ function actualizarEstado(estado, detalle = "") {
   } else if (estado === "error") {
     elementos.connection.classList.add("error");
     elementos.connectionLabel.textContent = "Error de sincronización";
-    elementos.syncTitle.textContent = "El servidor rechazó un cambio";
-    elementos.syncDetail.textContent = detalle || "Revisa la operación pendiente antes de volver a intentarlo.";
+    elementos.syncTitle.textContent = "No se pudo completar la sincronización";
+    elementos.syncDetail.textContent = detalle || "Revisa el detalle y vuelve a intentarlo.";
   } else {
     elementos.connection.classList.add("offline");
     elementos.connectionLabel.textContent = navigator.onLine ? "Servidor no disponible" : "Sin conexión";
@@ -1616,15 +1812,23 @@ async function ejecutarSincronizacion() {
   let reintentoAutomatico = false;
   let falloPermanente = false;
   let esperaMinimaReintento = 0;
+  let instantaneaTomada = false;
+  let huboCambiosEnviados = false;
+  let incidenciaEnCurso = null;
   try {
     await actualizarServidorSeleccionado();
     let cursor = await leerCursor();
-    if (cursor === null) cursor = await tomarInstantaneaBase();
-    else cursor = await sincronizarEventos(cursor);
     if (cursor === null) {
+      cursor = await tomarInstantaneaBase();
+      instantaneaTomada = cursor !== null;
+    } else {
+      cursor = await sincronizarEventos(cursor);
+    }
+    if (cursor === null && !instantaneaTomada) {
       const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
       if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
       await guardarInstantanea(cuerpo);
+      instantaneaTomada = true;
     }
 
     const cola = (await leerTodo("pendientes")).sort((a, b) => a.orden - b.orden);
@@ -1645,6 +1849,7 @@ async function ejecutarSincronizacion() {
       }
       if (bloqueadas.has(id)) continue;
 
+      incidenciaEnCurso = id;
       const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/cambios`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -1662,31 +1867,40 @@ async function ejecutarSincronizacion() {
           hayConflicto = true;
         }
         await terminado;
+        incidenciaEnCurso = null;
       } else if (!respuesta.ok) {
         throw crearErrorHttp(respuesta, cuerpo?.error || `El servidor respondió ${respuesta.status}.`);
       } else {
         validarConfirmacionRemota(cuerpo, fila.cambio);
         await guardarConfirmacion(cuerpo, fila);
+        huboCambiosEnviados = true;
+        incidenciaEnCurso = null;
       }
     }
 
-    if (cursor !== null) cursor = await sincronizarEventos(cursor);
-    if (cursor === null) {
+    if (cursor !== null && huboCambiosEnviados) cursor = await sincronizarEventos(cursor);
+    if (cursor === null && !instantaneaTomada) {
       const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
       if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo actualizar la bitácora.");
       await guardarInstantanea(cuerpo);
+      instantaneaTomada = true;
     }
     const restantes = await leerTodo("pendientes");
     hayConflicto = hayConflicto || restantes.some((fila) => fila.conflicto);
     await guardarUltimoContacto();
     reintentosFallidos = 0;
     reintentoServidorHasta = 0;
+    sincronizacionPausadaPorError = false;
+    incidenciaPausadaPorError = null;
     actualizarEstado(hayConflicto ? "conflict" : "online");
   } catch (error) {
-    reintentoAutomatico = error instanceof TypeError || !Number.isInteger(error.status)
-      || error.status === 408 || error.status === 429 || error.status >= 500;
+    const codigoHttp = Number.isInteger(error?.status) ? error.status : 0;
+    reintentoAutomatico = error instanceof TypeError || error?.name === "AbortError"
+      || codigoHttp === 408 || codigoHttp === 429 || codigoHttp >= 500;
     falloPermanente = !reintentoAutomatico;
-    esperaMinimaReintento = error.retryAfterMs || 0;
+    sincronizacionPausadaPorError = falloPermanente;
+    incidenciaPausadaPorError = falloPermanente ? incidenciaEnCurso : null;
+    esperaMinimaReintento = reintentoAutomatico ? error.retryAfterMs || 0 : 0;
     reintentoServidorHasta = esperaMinimaReintento
       ? Date.now() + esperaMinimaReintento
       : 0;
@@ -1709,13 +1923,36 @@ async function ejecutarSincronizacion() {
     } else if (!restantes.length && !hayConflicto) {
       limpiarReintento(true);
     }
+    programarActualizacionRemota();
   }
 }
 
 function sincronizar() {
+  if (servidorLocalPendienteDeInicio() || sincronizacionPausadaPorError) return;
+  const esperaServidor = reintentoServidorHasta - Date.now();
+  if (esperaServidor > 0) {
+    programarReintento(esperaServidor);
+    return;
+  }
+  if (syncInProgress || sincronizacionEnCola) return;
   limpiarReintento();
   if (navigator.locks?.request) {
-    return navigator.locks.request(SYNC_LOCK_NAME, ejecutarSincronizacion);
+    sincronizacionEnCola = true;
+    if (db) {
+      actualizarEstado("waiting");
+      elementos.syncButton.disabled = true;
+    }
+    return navigator.locks.request(SYNC_LOCK_NAME, () => {
+      sincronizacionEnCola = false;
+      return ejecutarSincronizacion().finally(() => {
+        elementos.syncButton.disabled = false;
+      });
+    }).catch((error) => {
+      sincronizacionEnCola = false;
+      elementos.syncButton.disabled = false;
+      actualizarEstado("error", error.message || "No se pudo iniciar la sincronización.");
+      programarActualizacionRemota();
+    });
   }
   return ejecutarSincronizacion();
 }
@@ -1812,35 +2049,65 @@ document.querySelector("#clear-filters").addEventListener("click", () => {
   elementos.searchInput.focus();
 });
 document.querySelector("#server-settings-button").addEventListener("click", abrirConfiguracionServidor);
+elementos.dismissUpdateButton.addEventListener("click", () => {
+  elementos.updateNotice.hidden = true;
+});
+elementos.reloadAppButton.addEventListener("click", recargarAplicacionActualizada);
+elementos.copyDiagnosticsButton.addEventListener("click", copiarDiagnosticoArranque);
+elementos.retryLocalServerButton.addEventListener("click", reintentarServidorLocal);
 elementos.testServerButton.addEventListener("click", probarConexionServidor);
 elementos.serverUrlInput.addEventListener("input", () => {
   elementos.serverTestStatus.hidden = true;
 });
 elementos.storagePersistButton.addEventListener("click", protegerAlmacenamiento);
-elementos.titleInput.addEventListener("input", () =>
-  actualizarContadorCaracteres(elementos.titleInput, elementos.titleCount, 160));
-elementos.descriptionInput.addEventListener("input", () =>
-  actualizarContadorCaracteres(elementos.descriptionInput, elementos.descriptionCount, 4000));
 document.querySelector("#close-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#cancel-dialog").addEventListener("click", () => elementos.dialog.close());
 document.querySelector("#close-server-dialog").addEventListener("click", () => elementos.serverDialog.close());
 document.querySelector("#cancel-server-dialog").addEventListener("click", () => elementos.serverDialog.close());
 elementos.form.addEventListener("submit", guardarFormulario);
+elementos.titleInput.addEventListener("input", actualizarContadoresFormulario);
+elementos.descriptionInput.addEventListener("input", actualizarContadoresFormulario);
 elementos.serverForm.addEventListener("submit", guardarConfiguracionServidor);
 elementos.lanShareInput.addEventListener("change", cambiarCompartirRed);
 window.addEventListener("online", sincronizarAutomaticamente);
 window.addEventListener("offline", () => {
   limpiarReintento();
+  detenerActualizacionRemota();
   actualizarEstado("offline");
 });
 window.addEventListener("focus", sincronizarAutomaticamente);
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") sincronizarAutomaticamente();
+  if (document.visibilityState === "visible") {
+    sincronizarAutomaticamente();
+    programarActualizacionRemota();
+  } else {
+    detenerActualizacionRemota();
+  }
 });
-function procesarMensajePestanas(tipo) {
-  if (tipo === "actualizar") {
+function recargarAplicacionActualizada() {
+  if ((elementos.dialog.open || elementos.serverDialog.open)
+    && !window.confirm("Hay un formulario abierto. Si recargas ahora, perderás los datos que aún no hayas guardado. ¿Continuar?")) {
+    return;
+  }
+  location.reload();
+}
+
+function procesarMensajePestanas(entrada) {
+  const mensaje = typeof entrada === "string" ? { tipo: entrada } : entrada;
+  if (!mensaje || typeof mensaje !== "object") return;
+  if (mensaje.tipo === "actualizar") {
     dibujar(false).catch(() => {});
-  } else if (tipo === "servidor-cambio") {
+    mostrarUltimoContacto().catch(() => {});
+    const mismaIncidenciaCorregida = mensaje.incidenciaId !== null
+      && mensaje.incidenciaId === incidenciaPausadaPorError;
+    if (sincronizacionPausadaPorError
+      && (mensaje.sustituyeTodo === true || mismaIncidenciaCorregida)) {
+      sincronizacionPausadaPorError = false;
+      incidenciaPausadaPorError = null;
+      sincronizarAutomaticamente();
+    }
+  } else if (mensaje.tipo === "servidor-cambio") {
+    mostrarUltimoContacto().catch(() => {});
     sincronizarPorAccion();
   }
 }
@@ -1848,16 +2115,21 @@ function procesarMensajePestanas(tipo) {
 window.addEventListener("storage", (evento) => {
   if (evento.key !== MENSAJE_PESTANAS_KEY || !evento.newValue) return;
   try {
-    procesarMensajePestanas(JSON.parse(evento.newValue).tipo);
+    procesarMensajePestanas(JSON.parse(evento.newValue));
   } catch {
     // Ignora notificaciones incompletas o ajenas a esta versión.
   }
 });
 window.addEventListener("pagehide", () => {
+  detenerActualizacionRemota();
   canalActualizaciones?.close();
   canalActualizaciones = null;
 });
-window.addEventListener("pageshow", conectarCanalActualizaciones);
+window.addEventListener("pageshow", () => {
+  conectarCanalActualizaciones();
+  sincronizarAutomaticamente();
+  programarActualizacionRemota();
+});
 
 async function iniciar() {
   try {
@@ -1884,9 +2156,22 @@ async function iniciar() {
     }
     await refrescarCompartirRed();
     await dibujar();
-    if ("serviceWorker" in navigator) navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+    if ("serviceWorker" in navigator) {
+      let controladorYaDisponible = Boolean(navigator.serviceWorker.controller);
+      navigator.serviceWorker.addEventListener("controllerchange", () => {
+        if (!controladorYaDisponible) {
+          controladorYaDisponible = true;
+          return;
+        }
+        elementos.updateNotice.hidden = false;
+      });
+      navigator.serviceWorker.register("/service-worker.js").catch(() => {});
+    }
     if (errorInicio) {
-      actualizarEstado("offline", `No se pudo iniciar el servidor local: ${errorInicio}`);
+      elementos.syncDiagnosticsText.textContent = errorInicio;
+      elementos.syncDiagnostics.hidden = false;
+      elementos.retryLocalServerButton.hidden = !window.__TAURI__?.core?.invoke;
+      actualizarEstado("startup-error", "Revisa los detalles técnicos o selecciona otro servidor.");
       return;
     }
     await sincronizar();

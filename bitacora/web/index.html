@@ -25,6 +25,14 @@
         </div>
       </header>
 
+      <aside class="update-notice" id="update-notice" aria-label="Actualización disponible" hidden>
+        <p role="status" aria-live="polite">Hay una versión nueva de Bitácora. Recarga para aplicarla.</p>
+        <div class="update-actions">
+          <button class="text-button" id="dismiss-update-button" type="button">Ahora no</button>
+          <button class="button button-secondary" id="reload-app-button" type="button">Recargar</button>
+        </div>
+      </aside>
+
       <section class="intro" aria-labelledby="page-title">
         <p class="eyebrow">ESPACIO COMPARTIDO <span aria-hidden="true">·</span> DEMO LOCAL-FIRST</p>
         <div class="intro-row">
@@ -46,7 +54,7 @@
       <section class="sync-card" aria-label="Estado de sincronización">
         <div class="sync-copy">
           <span class="sync-icon" aria-hidden="true">↗</span>
-          <div><strong id="sync-title" role="status" aria-live="polite" aria-atomic="true">Cambios guardados en este dispositivo</strong><p id="sync-detail">La sincronización se iniciará en cuanto el servidor esté disponible.</p><progress class="sync-progress" id="sync-progress" max="1" value="0" aria-label="Progreso de sincronización" hidden></progress></div>
+          <div><strong id="sync-title" role="status" aria-live="polite" aria-atomic="true">Cambios guardados en este dispositivo</strong><p id="sync-detail">La sincronización se iniciará en cuanto el servidor esté disponible.</p><details class="sync-diagnostics" id="sync-diagnostics" hidden><summary>Ver detalles técnicos</summary><pre id="sync-diagnostics-text"></pre><div class="diagnostics-actions"><button class="text-button" id="copy-diagnostics-button" type="button">Copiar diagnóstico</button><button class="text-button" id="retry-local-server-button" type="button" hidden>Reintentar servidor local</button><span class="sr-only" id="diagnostics-copy-status" role="status" aria-live="polite"></span></div></details><progress class="sync-progress" id="sync-progress" max="1" value="0" aria-label="Progreso de sincronización" hidden></progress></div>
         </div>
         <button class="button button-secondary" id="sync-button" type="button">Sincronizar ahora</button>
       </section>
@@ -109,7 +117,7 @@
         <div class="dialog-heading"><div><p class="eyebrow">CONEXIÓN</p><h2>Servidor de Bitácora</h2></div><button class="icon-button" id="close-server-dialog" type="button" aria-label="Cerrar">×</button></div>
         <label for="server-url-input">Dirección del servidor</label>
         <input id="server-url-input" name="servidor" type="url" inputmode="url" placeholder="http://192.168.1.20:8000" autocomplete="url">
-        <p class="settings-help">Deja el campo vacío para usar el servidor de esta página. En escritorio, el valor vacío usa el servidor local de Bitácora.</p>
+        <p class="settings-help">En el navegador, abre Bitácora desde la dirección del servidor que quieras usar. En escritorio puedes indicar otra dirección; al dejar el campo vacío se usa el servidor local de Bitácora.</p>
         <button class="button button-secondary" id="test-server-button" type="button">Probar conexión</button>
         <p class="settings-help" id="server-test-status" role="status" aria-live="polite" hidden></p>
         <div class="lan-share-control" id="lan-share-control" hidden>

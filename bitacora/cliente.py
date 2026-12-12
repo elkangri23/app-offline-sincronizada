@@ -3,6 +3,7 @@ import csv
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -509,7 +510,7 @@ def mensaje_error_http(codigo):
 
 
 def normalizar_url_servidor(url):
-    error = "La URL debe ser un origen HTTP o HTTPS, sin credenciales, ruta, consulta ni fragmento"
+    error = "La URL debe ser un origen HTTP o HTTPS válido, sin credenciales, ruta, consulta ni fragmento"
     if not isinstance(url, str):
         raise ValueError(error)
     url = url.strip()
@@ -521,6 +522,7 @@ def normalizar_url_servidor(url):
     except ValueError as causa:
         raise ValueError(error) from causa
     if (destino.scheme not in {"http", "https"} or not destino.hostname
+            or not validar_nombre_host_url(destino.hostname)
             or destino.username is not None or destino.password is not None
             or "@" in destino.netloc or destino.netloc.endswith(":")
             or "\\" in destino.netloc or "%" in destino.netloc
@@ -528,7 +530,47 @@ def normalizar_url_servidor(url):
             or "?" in url or "#" in url
             or (puerto is not None and not 1 <= puerto <= 65535)):
         raise ValueError(error)
-    return f"{destino.scheme}://{destino.netloc}"
+    host = destino.hostname
+    if ":" in host:
+        host = f"[{ipaddress.IPv6Address(host)}]"
+    else:
+        punto_final = host.endswith(".")
+        nombre = host[:-1] if punto_final else host
+        host = nombre.encode("idna").decode("ascii").lower()
+        if punto_final:
+            host += "."
+    puerto_normalizado = destino.port
+    if puerto_normalizado in ({80} if destino.scheme == "http" else {443}):
+        puerto_normalizado = None
+    autoridad = host if puerto_normalizado is None else f"{host}:{puerto_normalizado}"
+    return f"{destino.scheme}://{autoridad}"
+
+
+def validar_nombre_host_url(host):
+    if ":" in host:
+        if "%" in host:
+            return False
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return True
+    nombre = host[:-1] if host.endswith(".") else host
+    if not nombre:
+        return False
+    try:
+        ascii_host = nombre.encode("idna").decode("ascii")
+    except UnicodeError:
+        return False
+    if len(ascii_host) > 253:
+        return False
+    for etiqueta in ascii_host.split("."):
+        if (not 1 <= len(etiqueta) <= 63
+                or not etiqueta[0].isalnum() or not etiqueta[-1].isalnum()
+                or not all(caracter.isascii() and (caracter.isalnum() or caracter == "-")
+                           for caracter in etiqueta)):
+            return False
+    return True
 
 
 def validar_incidencia_remota(incidencia):
@@ -683,6 +725,7 @@ def sincronizar_eventos(db, url, cursor):
 def sincronizar(ruta, url):
     url = normalizar_url_servidor(url)
     cursor_preparado = False
+    instantanea_tomada = False
     cursor = None
     try:
         while True:
@@ -700,13 +743,17 @@ def sincronizar(ruta, url):
                         cursor = None
                     if cursor is None:
                         cursor = tomar_instantanea_base(db, url)
+                        instantanea_tomada = cursor is not None
                     cursor_preparado = True
                 if cursor is None:
-                    guardar_instantanea(db, pedir(url + "/incidencias"))
+                    if not instantanea_tomada:
+                        guardar_instantanea(db, pedir(url + "/incidencias"))
+                        instantanea_tomada = True
                 else:
                     cursor = sincronizar_eventos(db, url, cursor)
-                    if cursor is None:
+                    if cursor is None and not instantanea_tomada:
                         guardar_instantanea(db, pedir(url + "/incidencias"))
+                        instantanea_tomada = True
                 fila = db.execute("""
                     SELECT p.* FROM pendientes p
                     WHERE NOT EXISTS (

@@ -24,14 +24,18 @@ Construir una demo local-first que permita crear y editar incidencias desde dos 
 
 La aplicación no esperará al servidor para confirmar una edición. Cada dispositivo guarda primero el cambio en su base de datos local y lo añade a una bandeja de salida. Un proceso de sincronización envía los cambios cuando puede; el servidor los valida y los distribuye. El sistema debe tolerar que una operación se reenvíe y que la conexión se corte a mitad de una sincronización.
 
-## Cómo la desarrollaríamos
+## Implementación actual
 
-1. **Modelo y flujo en línea.** Crear un espacio de trabajo y registros con título, descripción y estado. Implementar API y persistencia central.
-2. **Cliente web local.** Guardar una copia local, permitir ediciones sin red y mostrar su estado de sincronización.
-3. **Sincronización.** Añadir cambios pendientes, cursor o marcas de versión, reintentos e idempotencia. Probar desconexiones intencionadas.
-4. **Aplicación de escritorio.** Empaquetar la experiencia con Tauri y usar almacenamiento local apropiado para escritorio.
-5. **Conflictos.** Editar el mismo registro desde dos dispositivos desconectados. Empezar con una política explícita y luego probar una alternativa basada en CRDT.
-6. **Pruebas de aprendizaje.** Documentar qué sucede con duplicados, borrados, reinicios, relojes distintos y reconexiones.
+- **Servidor:** API HTTP en Python con SQLite, control optimista de versiones,
+  claves idempotentes y un historial acotado de eventos incrementales.
+- **Cliente web:** interfaz compartida con IndexedDB, cola local, trabajo sin
+  conexión, instalación PWA, reintentos y resolución visible de conflictos.
+- **Cliente de escritorio:** aplicación Tauri para Windows que empaqueta la
+  misma interfaz y administra un servidor Python local.
+- **CLI:** cliente Python con SQLite para crear, consultar, sincronizar,
+  resolver conflictos y exportar o restaurar copias.
+- **Compatibilidad:** los clientes pueden recuperar una instantánea completa
+  cuando el servidor no ofrece eventos incrementales o el cursor ya caducó.
 
 ## Alcance inicial
 
@@ -41,10 +45,6 @@ La aplicación no esperará al servidor para confirmar una edición. Cada dispos
 - Indicador visible de conexión y cambios pendientes.
 - Simulación reproducible de dos clientes que editan el mismo elemento.
 
-## Tecnologías candidatas
-
-Tauri para escritorio y una interfaz web compartida; SQLite en escritorio, IndexedDB en navegador y un servidor HTTP con base de datos relacional. Las elegiremos al iniciar según el objetivo de aprendizaje; no son decisiones cerradas.
-
 ## Terminado cuando
 
 Se puede editar la bitácora desde web y escritorio sin conexión, cerrar y abrir el cliente conservando los cambios, reconectar y obtener un estado coherente en ambos clientes y el servidor. Los conflictos quedan visibles y explicados, no se pierden silenciosamente.
@@ -53,11 +53,11 @@ Se puede editar la bitácora desde web y escritorio sin conexión, cerrar y abri
 
 Autenticación de producción, permisos complejos, colaboración en tiempo real tipo documento y despliegue público. La prioridad es comprender y poder observar la sincronización.
 
-## Primera iteración ejecutable
+## Probar el cliente de terminal
 
-Requiere Python 3.10 o posterior. Usa la biblioteca estándar y dos archivos
-SQLite, uno por cliente y otro para el servidor. El cliente de terminal permite
-probar el flujo antes de incorporar la interfaz web y el empaquetado Tauri.
+Requiere Python 3.10 o posterior. Usa la biblioteca estándar y archivos SQLite
+locales para el servidor y cada cliente. La CLI permite inspeccionar y
+reproducir el flujo de sincronización directamente desde dos terminales.
 
 ```bash
 # Terminal 1
@@ -157,6 +157,8 @@ y columnas necesarias sean compatibles con Bitácora.
 - `GET /eventos?solo_cursor=1` devuelve el cursor actual. `GET /eventos?desde=N&limite=500` entrega cambios en orden, con el cursor siguiente y el indicador de última página. Los clientes hacen una instantánea al inicializar o si el cursor deja de ser válido; después aplican solo los eventos nuevos, incluidas las eliminaciones.
 - El servidor conserva los 10 000 eventos más recientes en SQLite. Si un cliente lleva tanto tiempo desconectado que su cursor ya no está en el historial, recibe una respuesta para tomar una nueva instantánea y continuar desde el cursor actual. Las claves de idempotencia se conservan en la tabla de operaciones para aceptar reintentos tardíos.
 - `POST /cambios` recibe `operacion` (UUID estable del envío), `id` (UUID de la incidencia), `titulo`, `descripcion`, `estado` y `version_base` (0 al crear). Devuelve la incidencia confirmada con HTTP 200. Un reenvío idéntico devuelve la confirmación guardada, incluso tras reiniciar el servidor. Una versión base obsoleta devuelve HTTP 409 con la incidencia actual.
+- El servidor limita cada cuerpo de cambio a 65 536 bytes; rechaza longitudes inválidas o vacías con HTTP 400 y cuerpos mayores con HTTP 413.
+- `POST /cambios` requiere `Content-Type: application/json` (se admite un parámetro de codificación); otros tipos reciben HTTP 415.
 - Si el cliente se desconecta después de que el servidor guarde un cambio, el servidor cierra la respuesta fallida y la siguiente petición con el mismo UUID recupera la confirmación guardada sin repetir el cambio.
 - Para eliminar, el mismo contrato acepta `accion: "eliminar"`. El servidor elimina la incidencia solo si coincide `version_base`, y guarda la confirmación idempotente para tolerar reenvíos. Las ediciones concurrentes devuelven HTTP 409 y quedan visibles para resolverlas desde el cliente web.
 - El cliente guarda la incidencia y su operación en una sola transacción. Envía por orden y retira cada operación tras recibir la confirmación. Si se corta la conexión, la siguiente ejecución de `sincronizar` vuelve a usar el mismo UUID. Cada cliente conserva su cursor de descarga localmente y no vuelve a pedir la instantánea completa en cada sincronización.
@@ -182,17 +184,23 @@ El servidor también sirve una interfaz web en `http://127.0.0.1:8000`. Guarda
 las incidencias y la cola de cambios en IndexedDB, así que las ediciones se
 conservan al cerrar el navegador y se pueden hacer sin conexión. Al volver a
 abrir la página o recuperar la conexión, intenta sincronizar automáticamente.
+Mientras la página está visible, comprueba aproximadamente cada 30 segundos si
+otros dispositivos han enviado cambios nuevos; usa el cursor incremental para
+evitar descargar toda la lista. En servidores antiguos sin cursor incremental,
+reduce estas consultas a una cada dos minutos.
 También se puede usar **Sincronizar ahora** para reintentar manualmente.
 El formulario muestra el recuento de caracteres del título y la descripción
 mientras escribes; cuenta caracteres Unicode y usa los mismos límites que la
 API: 160 para el título y 4 000 para la descripción.
 Si el servidor no responde, la app reintenta automáticamente cada vez más
 espaciado, hasta un minuto entre intentos. Los errores que requieren corregir
-un cambio pendiente se muestran para que no se repitan automáticamente.
+un cambio pendiente quedan pausados hasta corregir esa incidencia (también desde
+otra pestaña) o pulsar **Sincronizar ahora**.
 La tarjeta de sincronización muestra el tiempo programado hasta el siguiente
-reintento automático. Volver a la pestaña adelanta el intervalo de espera local;
-si el servidor indica un plazo con `Retry-After`, se conserva en los reintentos
-automáticos. **Sincronizar ahora** permite hacer un intento manual antes de ese plazo.
+reintento automático. En errores temporales, volver a la pestaña adelanta el
+intervalo de espera local; si el servidor indica un plazo con `Retry-After`, se
+conserva en los reintentos automáticos. **Sincronizar ahora** permite hacer un
+intento manual antes de ese plazo.
 Al enviar una cola de cambios, la tarjeta también muestra su progreso.
 Al procesar una cola, la tarjeta de sincronización indica el cambio que está revisando.
 El pie de la página muestra cuándo fue el último contacto correcto con el
@@ -235,9 +243,10 @@ La cola restaurada se reanuda contra el servidor que esté seleccionado. El
 formato también se comparte con los comandos de copia del cliente de terminal.
 La web también acepta copias CLI creadas con la versión anterior del formato.
 En la configuración del servidor, **Probar conexión** consulta el endpoint de
-salud para confirmar que la dirección corresponde a una instancia de Bitácora.
-La comprobación es opcional: se puede guardar una dirección aunque el servidor
-esté temporalmente offline y sincronizar más tarde.
+salud para confirmar que la dirección corresponde a una instancia de Bitácora;
+si el servidor antiguo no ofrece ese endpoint, valida el formato de su lista de
+incidencias. La comprobación es opcional: se puede guardar una dirección aunque
+el servidor esté temporalmente offline y sincronizar más tarde.
 
 Si dos dispositivos editan la misma incidencia a partir de versiones distintas,
 la interfaz conserva los cambios locales y muestra una opción para elegir la
@@ -259,7 +268,9 @@ La primera visita requiere que el servidor esté en marcha. En `localhost`, la
 página, los iconos de instalación y sus recursos se guardan en la caché del
 navegador para volver a abrir la interfaz sin conexión.
 Al actualizar esos recursos, se incrementa la versión de caché del service
-worker para que las instalaciones existentes reciban los archivos nuevos.
+worker para que las instalaciones existentes reciban los archivos nuevos. Si
+una app abierta recibe una versión nueva, ofrece recargarla cuando el usuario
+esté listo.
 Las pestañas de Bitácora cierran su conexión cuando otra inicia una migración
 de IndexedDB. Si una pestaña antigua no la libera, Bitácora indica que la cierres
 y recargues la pestaña actual.
@@ -299,6 +310,10 @@ interfaz web y arranca el servidor Python incluido. El servidor escucha en el
 puerto `8000` de este equipo y guarda su base de datos en la carpeta de datos
 de Bitácora. Si ya hay un servidor Bitácora válido en ese puerto, la app se
 conecta a él y no inicia otro.
+Si el servidor auxiliar no arranca, la app informa si el puerto está ocupado y
+muestra las últimas líneas de salida disponibles para facilitar el diagnóstico;
+el panel técnico permite copiarlas para compartir el error y reintentar el
+servidor local sin cerrar la app.
 
 ```powershell
 # Instalar una vez, desde la raíz del repositorio

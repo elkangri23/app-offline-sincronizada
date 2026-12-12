@@ -1,17 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::{
+    collections::VecDeque,
     fs,
     io::{ErrorKind, Read, Write},
     net::{Ipv6Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 use tauri::{AppHandle, Manager, RunEvent, State};
-use tauri_plugin_shell::{process::CommandChild, ShellExt};
+use tauri_plugin_shell::{
+    process::{CommandChild, CommandEvent},
+    ShellExt,
+};
+
+const VERSION_API: u64 = 1;
 
 struct BackendState {
     configuracion: Mutex<()>,
@@ -94,12 +100,7 @@ fn validar_autoridad(autoridad: &str) -> Result<(), String> {
         let mut partes = autoridad.split(':');
         let host = partes.next().unwrap_or_default();
         let puerto = partes.next();
-        if partes.next().is_some()
-            || host.is_empty()
-            || !host
-                .chars()
-                .all(|caracter| caracter.is_ascii_alphanumeric() || matches!(caracter, '.' | '-'))
-        {
+        if partes.next().is_some() || !validar_nombre_host(host) {
             return Err(error.into());
         }
         if let Some(puerto) = puerto {
@@ -107,6 +108,21 @@ fn validar_autoridad(autoridad: &str) -> Result<(), String> {
         }
         Ok(())
     }
+}
+
+fn validar_nombre_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|etiqueta| {
+            let bytes = etiqueta.as_bytes();
+            (1..=63).contains(&bytes.len())
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+        })
 }
 
 fn validar_puerto(puerto: &str, error: &str) -> Result<(), String> {
@@ -162,7 +178,7 @@ fn servicio_disponible() -> bool {
             serde_json::from_str::<serde_json::Value>(&cuerpo).is_ok_and(|salud| {
                 salud.get("aplicacion").and_then(serde_json::Value::as_str) == Some("bitacora")
                     && salud.get("estado").and_then(serde_json::Value::as_str) == Some("ok")
-                    && salud.get("version").and_then(serde_json::Value::as_u64) == Some(1)
+                    && salud.get("version").and_then(serde_json::Value::as_u64) == Some(VERSION_API)
             })
         }
         Some((404, _)) => {
@@ -308,15 +324,72 @@ fn iniciar_servidor(
             proceso: None,
         })?;
 
-    tauri::async_runtime::spawn(async move { while eventos.recv().await.is_some() {} });
+    let salida_reciente = Arc::new(Mutex::new(VecDeque::new()));
+    let salida_servidor = Arc::clone(&salida_reciente);
+    tauri::async_runtime::spawn(async move {
+        while let Some(evento) = eventos.recv().await {
+            let (canal, texto) = match evento {
+                CommandEvent::Stdout(salida) => {
+                    ("salida", String::from_utf8_lossy(&salida).into_owned())
+                }
+                CommandEvent::Stderr(salida) => {
+                    ("error", String::from_utf8_lossy(&salida).into_owned())
+                }
+                CommandEvent::Error(error) => ("error", error),
+                CommandEvent::Terminated(resultado) => {
+                    if let Ok(mut lineas) = salida_servidor.lock() {
+                        lineas.push_back(format!(
+                            "El proceso terminó con código {:?}.",
+                            resultado.code
+                        ));
+                        while lineas.len() > 8 {
+                            lineas.pop_front();
+                        }
+                    }
+                    break;
+                }
+                _ => continue,
+            };
+            if let Ok(mut lineas) = salida_servidor.lock() {
+                for linea in texto
+                    .lines()
+                    .map(str::trim)
+                    .filter(|linea| !linea.is_empty())
+                {
+                    let linea = linea.chars().take(400).collect::<String>();
+                    lineas.push_back(format!("{canal}: {linea}"));
+                    while lineas.len() > 8 {
+                        lineas.pop_front();
+                    }
+                }
+            }
+        }
+    });
 
     let Some(direcciones_lan) = esperar_puerto(&archivo_puerto) else {
         let error_limpieza = detener_servidor_local(proceso).err();
+        let mensaje_inicio = if servicio_disponible() {
+            "El servidor de Bitácora respondió, pero no publicó el estado de arranque esperado."
+        } else if consultar_servidor_local("/salud").is_some() {
+            "El puerto 8000 está ocupado por un servicio que no es compatible con Bitácora."
+        } else {
+            "El servidor local no pudo iniciar en el puerto 8000. Comprueba que el puerto esté libre y vuelve a abrir la app."
+        };
+        let detalle = salida_reciente
+            .lock()
+            .ok()
+            .map(|lineas| lineas.iter().cloned().collect::<Vec<_>>().join("\n"))
+            .unwrap_or_default();
+        let mensaje_inicio = if detalle.is_empty() {
+            mensaje_inicio.to_string()
+        } else {
+            format!("{mensaje_inicio}\nSalida reciente del servidor:\n{detalle}")
+        };
         let mensaje = error_limpieza.map_or_else(
-            || "El servidor local no pudo iniciar en el puerto 8000.".to_string(),
+            || mensaje_inicio.clone(),
             |error| {
                 format!(
-                    "El servidor local no pudo iniciar en el puerto 8000 y no se pudo detener correctamente: {error}"
+                    "{mensaje_inicio}\nAdemás, no se pudo detener correctamente el proceso iniciado: {error}"
                 )
             },
         );
@@ -644,7 +717,21 @@ fn set_backend_url(
         .procesos
         .lock()
         .map_err(|_| "No se pudo actualizar el servidor.".to_string())?;
-    let (url, mut nuevos_procesos, direcciones) = if servicio_disponible() {
+    let servidor_disponible = servicio_disponible();
+    if !servidor_disponible && !proceso.is_empty() {
+        let error_detencion = detener_procesos(&mut proceso);
+        if !esperar_puerto_libre() {
+            let detalle = error_detencion.map_or_else(
+                || "el proceso anterior no liberó el puerto 8000".to_string(),
+                |error| format!("no se pudo detener el proceso anterior: {error}"),
+            );
+            return Err(format!(
+                "No se puede reintentar el servidor local: {detalle}."
+            ));
+        }
+        proceso.clear();
+    }
+    let (url, mut nuevos_procesos, direcciones) = if servidor_disponible {
         ("http://127.0.0.1:8000".into(), None, Vec::new())
     } else {
         match iniciar_servidor(&app, &backend.datos, "127.0.0.1") {

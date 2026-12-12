@@ -36,6 +36,7 @@ ARCHIVOS_WEB = {
     "/service-worker.js": ("service-worker.js", "text/javascript; charset=utf-8"),
 }
 ORIGENES_TAURI = {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
+VERSION_API = 1
 MAX_EVENTOS = 10000
 CSP_WEB = (
     "default-src 'self'; connect-src 'self'; img-src 'self' data:; "
@@ -152,15 +153,21 @@ class API(BaseHTTPRequestHandler):
             self.wfile.write(datos)
             return
         if ruta == "/salud":
-            self.responder(200, {"aplicacion": "bitacora", "estado": "ok", "version": 1})
+            self.responder(200, {
+                "aplicacion": "bitacora", "estado": "ok", "version": VERSION_API,
+            })
             return
         if ruta == "/eventos":
             parametros = parse_qs(partes.query)
             if parametros.get("solo_cursor") == ["1"]:
-                with transaccion(
-                    self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
-                ) as db:
-                    cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
+                try:
+                    with transaccion(
+                        self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
+                    ) as db:
+                        cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
+                except sqlite3.Error as error:
+                    self.responder_error_sqlite(error)
+                    return
                 self.responder(200, {"cursor": cursor})
                 return
             try:
@@ -171,19 +178,23 @@ class API(BaseHTTPRequestHandler):
             except ValueError:
                 self.responder(400, {"error": "cursor_o_limite_invalido"})
                 return
-            with transaccion(
-                self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
-            ) as db:
-                cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
-                minimo = db.execute("SELECT MIN(cursor) FROM eventos").fetchone()[0]
-                if desde > cursor or (minimo is not None and desde < minimo - 1):
-                    self.responder(409, {"error": "cursor_fuera_de_rango"})
-                    return
-                filas = db.execute(
-                    "SELECT cursor, incidencia_id, incidencia FROM eventos "
-                    "WHERE cursor > ? AND cursor <= ? ORDER BY cursor LIMIT ?",
-                    (desde, cursor, limite),
-                ).fetchall()
+            try:
+                with transaccion(
+                    self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
+                ) as db:
+                    cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
+                    minimo = db.execute("SELECT MIN(cursor) FROM eventos").fetchone()[0]
+                    if desde > cursor or (minimo is not None and desde < minimo - 1):
+                        self.responder(409, {"error": "cursor_fuera_de_rango"})
+                        return
+                    filas = db.execute(
+                        "SELECT cursor, incidencia_id, incidencia FROM eventos "
+                        "WHERE cursor > ? AND cursor <= ? ORDER BY cursor LIMIT ?",
+                        (desde, cursor, limite),
+                    ).fetchall()
+            except sqlite3.Error as error:
+                self.responder_error_sqlite(error)
+                return
             eventos = [{
                 "cursor": fila["cursor"],
                 "id": fila["incidencia_id"],
@@ -200,10 +211,14 @@ class API(BaseHTTPRequestHandler):
         if ruta != "/incidencias":
             self.responder(404, {"error": "ruta_desconocida"})
             return
-        with transaccion(
-            self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
-        ) as db:
-            filas = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
+        try:
+            with transaccion(
+                self.server.ruta, ESQUEMA, solo_lectura=True, timeout=1.0,
+            ) as db:
+                filas = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
+        except sqlite3.Error as error:
+            self.responder_error_sqlite(error)
+            return
         self.responder(200, filas)
 
     def do_POST(self):
@@ -212,8 +227,26 @@ class API(BaseHTTPRequestHandler):
             return
         try:
             longitud = int(self.headers.get("Content-Length", 0))
-            if not 0 < longitud <= 65536:
-                raise ValueError("El cuerpo debe ocupar entre 1 y 65536 bytes")
+        except ValueError:
+            self.responder(400, {"error": "longitud_invalida"})
+            return
+        if longitud <= 0:
+            self.responder(400, {"error": "cuerpo_vacio"})
+            return
+        if longitud > 65536:
+            self.close_connection = True
+            self.responder(
+                413, {"error": "cuerpo_demasiado_grande"}, {"Connection": "close"},
+            )
+            return
+        tipo_contenido = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        if tipo_contenido != "application/json":
+            self.close_connection = True
+            self.responder(
+                415, {"error": "tipo_contenido_no_admitido"}, {"Connection": "close"},
+            )
+            return
+        try:
             estado, contenido = aplicar(self.server.ruta, json.loads(self.rfile.read(longitud)))
         except ValueError as error:
             estado, contenido = 400, {"error": str(error)}

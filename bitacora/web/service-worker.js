@@ -1,5 +1,5 @@
 // Incrementa esta versión cuando cambie alguno de los recursos de ARCHIVOS.
-const CACHE = "bitacora-shell-v70";
+const CACHE = "bitacora-shell-v107";
 const ARCHIVOS = [
   "/", "/app.js", "/styles.css", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png",
@@ -13,8 +13,11 @@ async function responderShellOffline() {
 }
 
 self.addEventListener("install", (evento) => {
-  evento.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(ARCHIVOS)));
-  self.skipWaiting();
+  evento.waitUntil(
+    caches.open(CACHE)
+      .then((cache) => cache.addAll(ARCHIVOS))
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener("activate", (evento) => {

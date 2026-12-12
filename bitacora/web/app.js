@@ -652,6 +652,12 @@ function clasificarSincronizacion(incidencia, cambios) {
   return cambios.length ? "pendiente" : "sincronizada";
 }
 
+function contarIncidenciasEnConflicto(pendientes) {
+  return new Set(pendientes
+    .filter((fila) => fila.conflicto)
+    .map((fila) => fila.cambio.id)).size;
+}
+
 const ETIQUETAS_SINCRONIZACION = {
   sincronizada: "Sincronizada",
   pendiente: "Pendiente de sincronizar",
@@ -661,9 +667,14 @@ const ETIQUETAS_SINCRONIZACION = {
 
 function ordenarIncidencias(incidencias) {
   const ordenadas = [...incidencias];
-  const porTitulo = (a, b) => a.titulo.localeCompare(b.titulo, "es", { sensitivity: "base" });
+  const porId = (a, b) => a.id.localeCompare(b.id);
+  const porTitulo = (a, b) => a.titulo.localeCompare(b.titulo, "es", { sensitivity: "base" })
+    || porId(a, b);
   if (elementos.sortFilter.value === "titulo_asc") return ordenadas.sort(porTitulo);
-  if (elementos.sortFilter.value === "titulo_desc") return ordenadas.sort((a, b) => porTitulo(b, a));
+  if (elementos.sortFilter.value === "titulo_desc") {
+    return ordenadas.sort((a, b) => b.titulo.localeCompare(a.titulo, "es", { sensitivity: "base" })
+      || porId(a, b));
+  }
   if (elementos.sortFilter.value === "estado") {
     return ordenadas.sort((a, b) => ESTADOS[a.estado].localeCompare(ESTADOS[b.estado], "es")
       || porTitulo(a, b));
@@ -713,7 +724,7 @@ async function obtenerBaseCompartible() {
   return base;
 }
 
-async function copiarEnlaceIncidencia(id) {
+async function compartirEnlaceIncidencia(id) {
   let base;
   try {
     base = await obtenerBaseCompartible();
@@ -725,28 +736,62 @@ async function copiarEnlaceIncidencia(id) {
   const enlace = new URL("/", base);
   enlace.searchParams.set("buscar", id);
   const textoEnlace = enlace.toString();
+  if (navigator.share) {
+    try {
+      await navigator.share({
+        title: "Bitácora",
+        text: "Incidencia de Bitácora",
+        url: textoEnlace,
+      });
+      elementos.exportStatus.textContent = "Incidencia compartida.";
+      elementos.exportStatus.hidden = false;
+      return;
+    } catch (error) {
+      if (error.name === "AbortError") return;
+    }
+  }
   try {
     if (!navigator.clipboard?.writeText) throw new Error("El portapapeles no está disponible.");
     await navigator.clipboard.writeText(textoEnlace);
     elementos.exportStatus.textContent = "Enlace a la incidencia copiado.";
     elementos.exportStatus.hidden = false;
   } catch {
-    window.prompt("Copia el enlace a la incidencia:", textoEnlace);
+    if (window.prompt("Copia el enlace a la incidencia:", textoEnlace) !== null) {
+      elementos.exportStatus.textContent = "Enlace a la incidencia listo para compartir.";
+      elementos.exportStatus.hidden = false;
+    }
   }
 }
 
-async function copiarEnlaceVista() {
+async function compartirVista() {
   try {
     const enlace = new URL("/", await obtenerBaseCompartible());
     enlace.search = location.search;
     const textoEnlace = enlace.toString();
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: "Bitácora",
+          text: "Vista filtrada de Bitácora",
+          url: textoEnlace,
+        });
+        elementos.exportStatus.textContent = "Vista compartida.";
+        elementos.exportStatus.hidden = false;
+        return;
+      } catch (error) {
+        if (error.name === "AbortError") return;
+      }
+    }
     try {
       if (!navigator.clipboard?.writeText) throw new Error("El portapapeles no está disponible.");
       await navigator.clipboard.writeText(textoEnlace);
       elementos.exportStatus.textContent = "Enlace a la vista copiado.";
       elementos.exportStatus.hidden = false;
     } catch {
-      window.prompt("Copia el enlace a esta vista:", textoEnlace);
+      if (window.prompt("Copia el enlace a esta vista:", textoEnlace) !== null) {
+        elementos.exportStatus.textContent = "Enlace a la vista listo para compartir.";
+        elementos.exportStatus.hidden = false;
+      }
     }
   } catch (error) {
     elementos.exportStatus.textContent = error.message || "No se pudo preparar el enlace a la vista.";
@@ -761,7 +806,9 @@ async function copiarDiagnosticoArranque() {
     await navigator.clipboard.writeText(diagnostico);
     elementos.diagnosticsCopyStatus.textContent = "Diagnóstico copiado.";
   } catch {
-    window.prompt("Copia el diagnóstico técnico:", diagnostico);
+    if (window.prompt("Copia el diagnóstico técnico:", diagnostico) !== null) {
+      elementos.diagnosticsCopyStatus.textContent = "Diagnóstico listo para copiar.";
+    }
   }
 }
 
@@ -931,7 +978,14 @@ async function exportarCsv() {
     enlace.click();
     enlace.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    elementos.exportStatus.textContent = `CSV descargado: ${visibles.length} resultados filtrados.`;
+    const conflictosExportados = visibles.filter((incidencia) =>
+      (pendientesPorId.get(incidencia.id) || []).some((fila) => fila.conflicto),
+    ).length;
+    const detalleIncidencias = `${visibles.length} ${visibles.length === 1 ? "incidencia" : "incidencias"}`;
+    const detalleConflictos = conflictosExportados
+      ? ` Incluye ${conflictosExportados} ${conflictosExportados === 1 ? "conflicto" : "conflictos"}.`
+      : "";
+    elementos.exportStatus.textContent = `CSV descargado: ${detalleIncidencias}.${detalleConflictos}`;
     elementos.exportStatus.hidden = false;
   } catch (error) {
     elementos.exportStatus.textContent = error.message || "No se pudo exportar el CSV.";
@@ -990,8 +1044,8 @@ async function dibujar(notificarOtrasPestanas = false, incidenciaId = null, sust
     elementos.loadMoreButton.textContent = `Mostrar ${Math.min(50, visibles.length - mostradas)} más`;
   }
 
-  const conflictos = pendientes.filter((fila) => fila.conflicto).length;
-  const cambiosSinConflicto = pendientes.length - conflictos;
+  const conflictos = contarIncidenciasEnConflicto(pendientes);
+  const cambiosSinConflicto = pendientes.filter((fila) => !fila.conflicto).length;
   const resumenPendientes = [];
   if (conflictos) {
     resumenPendientes.push(`${conflictos} ${conflictos === 1 ? "conflicto" : "conflictos"}`);
@@ -1003,6 +1057,11 @@ async function dibujar(notificarOtrasPestanas = false, incidenciaId = null, sust
 
   for (const incidencia of visibles.slice(0, limiteIncidenciasVisibles)) {
     elementos.issueList.append(crearTarjeta(incidencia, pendientesPorId.get(incidencia.id) || []));
+  }
+  if (!syncInProgress && !sincronizacionEnCola && !serverChangeInProgress
+    && !sincronizacionPausadaPorError && navigator.onLine
+    && ["Requiere atención", "Servidor conectado"].includes(elementos.connectionLabel.textContent)) {
+    actualizarEstadoConPendientes(pendientes);
   }
 }
 
@@ -1029,10 +1088,10 @@ function crearTarjeta(incidencia, cambios) {
     duplicar.addEventListener("click", () => abrirFormulario(incidencia, true));
     acciones.append(duplicar);
   }
-  const copiar = crear("button", "text-button", "Copiar enlace");
-  copiar.type = "button";
-  copiar.addEventListener("click", () => copiarEnlaceIncidencia(incidencia.id));
-  acciones.append(copiar);
+  const compartir = crear("button", "text-button", "Compartir enlace");
+  compartir.type = "button";
+  compartir.addEventListener("click", () => compartirEnlaceIncidencia(incidencia.id));
+  acciones.append(compartir);
   filaSuperior.append(estado, acciones);
 
   const titulo = crear("h3", "", incidencia.titulo);
@@ -1089,14 +1148,14 @@ function crearPanelConflicto(incidencia, conflicto) {
   const usarServidor = crear("button", "text-button", esEliminacion && !actual
     ? "Aceptar eliminación" : "Usar versión del servidor");
   usarServidor.type = "button";
-  usarServidor.addEventListener("click", () => resolverConflicto(incidencia.id, "servidor", conflicto)
+  usarServidor.addEventListener("click", () => resolverConflicto(incidencia.id, "servidor")
     .catch((error) => actualizarEstado("error", error.message || "No se pudo resolver el conflicto.")));
   acciones.append(usarServidor);
   if (actual || !esEliminacion) {
     const conservarLocal = crear("button", "text-button keep", esEliminacion
       ? "Mantener eliminación" : "Conservar mi versión");
     conservarLocal.type = "button";
-    conservarLocal.addEventListener("click", () => resolverConflicto(incidencia.id, "local", conflicto)
+    conservarLocal.addEventListener("click", () => resolverConflicto(incidencia.id, "local")
       .catch((error) => actualizarEstado("error", error.message || "No se pudo resolver el conflicto.")));
     acciones.append(conservarLocal);
   }
@@ -1473,7 +1532,6 @@ async function guardarFormulario(evento) {
 }
 
 async function guardarFusion(titulo) {
-  const conflicto = fusionActiva;
   const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
@@ -1481,8 +1539,16 @@ async function guardarFusion(titulo) {
   const [local, cola] = await Promise.all([
     solicitud(incidencias.get(editingId)), solicitud(pendientes.getAll()),
   ]);
-  if (!local) throw new Error("No encontramos la versión local que quieres combinar.");
+  if (!local) {
+    await terminado;
+    throw new Error("No encontramos la versión local que quieres combinar.");
+  }
   const relacionadas = cola.filter((fila) => fila.cambio.id === editingId);
+  const conflicto = relacionadas.find((fila) => fila.conflicto)?.conflicto;
+  if (!fusionActiva || !conflicto) {
+    await terminado;
+    throw new Error("El conflicto cambió en otra pestaña. Actualiza la lista antes de combinar.");
+  }
 
   const cambio = {
     operacion: crearUuid(),
@@ -1512,13 +1578,18 @@ async function guardarFusion(titulo) {
   sincronizarTrasCambioLocal(editingId);
 }
 
-async function resolverConflicto(id, opcion, conflicto) {
+async function resolverConflicto(id, opcion) {
   const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
   const pendientes = tx.objectStore("pendientes");
   const [local, cola] = await Promise.all([solicitud(incidencias.get(id)), solicitud(pendientes.getAll())]);
   const relacionadas = cola.filter((fila) => fila.cambio.id === id).sort((a, b) => a.orden - b.orden);
+  const conflicto = relacionadas.find((fila) => fila.conflicto)?.conflicto;
+  if (!conflicto) {
+    await terminado;
+    throw new Error("El conflicto ya no está pendiente. Actualiza la lista para ver el estado actual.");
+  }
 
   if (opcion === "servidor") {
     for (const fila of relacionadas) pendientes.delete(fila.orden);
@@ -1536,7 +1607,10 @@ async function resolverConflicto(id, opcion, conflicto) {
       sincronizarTrasCambioLocal(id);
       return;
     }
-    if (!local) throw new Error("No existe una versión local que se pueda conservar.");
+    if (!local) {
+      await terminado;
+      throw new Error("No existe una versión local que se pueda conservar.");
+    }
     const cambio = {
       operacion: crearUuid(), id, titulo: local.titulo,
       descripcion: local.descripcion, estado: local.estado, version_base: version,
@@ -1617,7 +1691,15 @@ async function guardarInstantanea(remotas) {
   const pendientes = tx.objectStore("pendientes");
   const [cola, locales] = await Promise.all([solicitud(pendientes.getAll()), solicitud(incidencias.getAll())]);
   const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
-  const idsRemotos = new Set(remotas.map((fila) => fila.id));
+  const remotasPorId = new Map(remotas.map((fila) => [fila.id, fila]));
+  const idsRemotos = new Set(remotasPorId.keys());
+  for (const fila of cola) {
+    if (!fila.conflicto) continue;
+    pendientes.put({
+      ...fila,
+      conflicto: { ...fila.conflicto, actual: remotasPorId.get(fila.cambio.id) || null },
+    });
+  }
   for (const local of locales) {
     if (!idsRemotos.has(local.id) && !idsConCambios.has(local.id)) incidencias.delete(local.id);
   }
@@ -1718,7 +1800,16 @@ async function guardarEventos(eventos, cursor) {
   for (const evento of eventos) {
     const actualizada = marcaActualizacion;
     marcaActualizacion += 1;
-    if (idsConCambios.has(evento.id)) continue;
+    if (idsConCambios.has(evento.id)) {
+      for (const fila of cola) {
+        if (fila.cambio.id !== evento.id || !fila.conflicto) continue;
+        pendientes.put({
+          ...fila,
+          conflicto: { ...fila.conflicto, actual: evento.incidencia },
+        });
+      }
+      continue;
+    }
     if (evento.incidencia) {
       incidencias.put({ ...evento.incidencia, actualizada });
     } else {
@@ -1839,6 +1930,23 @@ function actualizarEstado(estado, detalle = "") {
     elementos.connectionLabel.textContent = navigator.onLine ? "Servidor no disponible" : "Sin conexión";
     elementos.syncTitle.textContent = "Cambios guardados en este dispositivo";
     elementos.syncDetail.textContent = detalle || "Se enviarán al servidor cuando vuelva la conexión.";
+  }
+}
+
+function actualizarEstadoConPendientes(pendientes) {
+  const conflictos = contarIncidenciasEnConflicto(pendientes);
+  if (conflictos) {
+    const detalle = conflictos === 1
+      ? "1 incidencia necesita una decisión. Tus cambios locales siguen guardados."
+      : `${conflictos} incidencias necesitan una decisión. Tus cambios locales siguen guardados.`;
+    actualizarEstado("conflict", detalle);
+  } else if (pendientes.length) {
+    const detalle = pendientes.length === 1
+      ? "1 cambio pendiente sigue guardado en este dispositivo; se volverá a enviar automáticamente."
+      : `${pendientes.length} cambios pendientes siguen guardados en este dispositivo; se volverán a enviar automáticamente.`;
+    actualizarEstado("pending", detalle);
+  } else {
+    actualizarEstado("online");
   }
 }
 
@@ -2011,22 +2119,9 @@ async function ejecutarSincronizacion() {
     try {
       await dibujar(true);
       const restantes = await leerTodo("pendientes");
-      const conflictosRestantes = restantes.filter((fila) => fila.conflicto).length;
-      const hayConflicto = conflictosRestantes > 0;
+      const hayConflicto = restantes.some((fila) => fila.conflicto);
       if (!falloPermanente && !reintentoAutomatico) {
-        if (hayConflicto) {
-          const detalleConflictos = conflictosRestantes === 1
-            ? "1 incidencia necesita una decisión. Tus cambios locales siguen guardados."
-            : `${conflictosRestantes} incidencias necesitan una decisión. Tus cambios locales siguen guardados.`;
-          actualizarEstado("conflict", detalleConflictos);
-        } else if (restantes.length) {
-          const detallePendientes = restantes.length === 1
-            ? "1 cambio pendiente sigue guardado en este dispositivo; se volverá a enviar automáticamente."
-            : `${restantes.length} cambios pendientes siguen guardados en este dispositivo; se volverán a enviar automáticamente.`;
-          actualizarEstado("pending", detallePendientes);
-        } else {
-          actualizarEstado("online");
-        }
+        actualizarEstadoConPendientes(restantes);
       }
       if (reintentoAutomatico && navigator.onLine) {
         programarReintento(esperaMinimaReintento);
@@ -2127,7 +2222,7 @@ window.addEventListener("appinstalled", () => {
   elementos.exportStatus.hidden = false;
 });
 elementos.csvExportButton.addEventListener("click", exportarCsv);
-document.querySelector("#copy-view-link-button").addEventListener("click", copiarEnlaceVista);
+document.querySelector("#share-view-button").addEventListener("click", compartirVista);
 elementos.loadMoreButton.addEventListener("click", () => {
   limiteIncidenciasVisibles += 50;
   dibujar();

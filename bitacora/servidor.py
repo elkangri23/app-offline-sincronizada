@@ -10,8 +10,9 @@ from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
-from .modelo import INCIDENCIAS, guardar, transaccion, validar_cambio
+from .modelo import INCIDENCIAS, guardar, transaccion, validar_cambio, validar_incidencia
 
 ESQUEMA = INCIDENCIAS + """
 CREATE TABLE IF NOT EXISTS operaciones (
@@ -377,6 +378,60 @@ def copiar_base_sqlite(origen, destino, sobrescribir):
             temporal.unlink()
 
 
+def validar_incidencia_respaldo(incidencia):
+    if not isinstance(incidencia, dict):
+        raise ValueError("El respaldo contiene una incidencia inválida")
+    try:
+        if str(UUID(incidencia.get("id", ""))) != incidencia["id"]:
+            raise ValueError
+        validar_incidencia(incidencia.get("titulo"), incidencia.get("descripcion"),
+                           incidencia.get("estado"))
+    except (ValueError, TypeError, KeyError) as error:
+        raise ValueError("El respaldo contiene una incidencia inválida") from error
+    if type(incidencia.get("version")) is not int or not 0 <= incidencia["version"] < 2**63:
+        raise ValueError("El respaldo contiene una versión de incidencia inválida")
+
+
+def validar_contenido_respaldo(db):
+    for incidencia in db.execute("SELECT * FROM incidencias"):
+        validar_incidencia_respaldo(dict(incidencia))
+
+    for operacion in db.execute("SELECT * FROM operaciones"):
+        try:
+            cambio = json.loads(operacion["cambio"])
+            respuesta = json.loads(operacion["respuesta"])
+            validar_cambio(cambio)
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            raise ValueError("El respaldo contiene una operación inválida") from error
+        if operacion["id"] != cambio["operacion"] or not isinstance(respuesta, dict):
+            raise ValueError("El respaldo contiene una operación inválida")
+        if cambio.get("accion") == "eliminar":
+            if (respuesta.get("id") != cambio["id"]
+                    or type(respuesta.get("version")) is not int
+                    or respuesta["version"] != cambio["version_base"] + 1
+                    or respuesta.get("eliminada") is not True):
+                raise ValueError("El respaldo contiene una confirmación inválida")
+        else:
+            validar_incidencia_respaldo(respuesta)
+            if (respuesta["id"] != cambio["id"]
+                    or respuesta["version"] != cambio["version_base"] + 1):
+                raise ValueError("El respaldo contiene una confirmación inválida")
+
+    for evento in db.execute("SELECT * FROM eventos"):
+        try:
+            if str(UUID(evento["incidencia_id"])) != evento["incidencia_id"]:
+                raise ValueError
+            incidencia = json.loads(evento["incidencia"]) if evento["incidencia"] else None
+        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            raise ValueError("El respaldo contiene un evento inválido") from error
+        if type(evento["cursor"]) is not int or evento["cursor"] < 1:
+            raise ValueError("El respaldo contiene un cursor de eventos inválido")
+        if incidencia is not None:
+            validar_incidencia_respaldo(incidencia)
+            if incidencia["id"] != evento["incidencia_id"]:
+                raise ValueError("El evento no coincide con la incidencia indicada")
+
+
 def restaurar_respaldo(origen, destino):
     origen = Path(origen)
     destino = Path(destino)
@@ -402,6 +457,9 @@ def restaurar_respaldo(origen, destino):
     if (integridad != "ok" or not requeridas.issubset(tablas)
             or any(columnas[tabla] != esquema for tabla, esquema in esquemas.items())):
         raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+    with closing(sqlite3.connect(origen)) as db:
+        db.row_factory = sqlite3.Row
+        validar_contenido_respaldo(db)
     copia = copiar_base_sqlite(origen, destino, sobrescribir=False)
     copia["restaurado_desde"] = str(origen)
     return copia

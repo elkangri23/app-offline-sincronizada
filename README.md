@@ -156,6 +156,7 @@ estado actual del cliente antes de cargar el respaldo.
 los mismos filtros `--buscar`, `--estado` y `--sincronizacion` que `listar`.
 En las incidencias en conflicto incluye columnas para comparar la versión local
 con el título, descripción, estado y versión actuales del servidor.
+La respuesta del comando indica cuántas incidencias y conflictos exportó.
 Ambos comandos aceptan `--orden id`, `--orden titulo`, `--orden titulo-desc`
 o `--orden estado`; el orden también se aplica a las filas del CSV y funciona
 sin conexión. La búsqueda y el orden por título ignoran mayúsculas y acentos,
@@ -182,8 +183,9 @@ python3 -m bitacora.servidor --restaurar-respaldo copias/servidor.sqlite --db re
 python3 -m bitacora.servidor --db restaurado.sqlite
 ```
 
-Antes de copiar, la restauración comprueba la integridad SQLite y que las tablas
-y columnas necesarias sean compatibles con Bitácora.
+Antes de copiar, la restauración comprueba la integridad SQLite, las tablas y
+columnas necesarias y el contenido de incidencias, eventos y confirmaciones
+idempotentes.
 
 | Componente | Responsabilidad |
 | --- | --- |
@@ -209,7 +211,7 @@ y columnas necesarias sean compatibles con Bitácora.
 - Si el cliente se desconecta después de que el servidor guarde un cambio, el servidor cierra la respuesta fallida y la siguiente petición con el mismo UUID recupera la confirmación guardada sin repetir el cambio.
 - Para eliminar, el mismo contrato acepta `accion: "eliminar"`. El servidor elimina la incidencia solo si coincide `version_base`, y guarda la confirmación idempotente para tolerar reenvíos. Las ediciones concurrentes devuelven HTTP 409 y quedan visibles para resolverlas desde el cliente web.
 - El cliente guarda la incidencia y su operación en una sola transacción. Envía por orden y retira cada operación tras recibir la confirmación. Si se corta la conexión, la siguiente ejecución de `sincronizar` vuelve a usar el mismo UUID. Cada cliente conserva su cursor de descarga localmente y no vuelve a pedir la instantánea completa en cada sincronización.
-- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. La CLI permite elegir el servidor, conservar la versión local o combinar campos; la web ofrece esas opciones desde la tarjeta y un formulario de combinación.
+- `listar` muestra las operaciones pendientes y el detalle de los conflictos. Un conflicto conserva la edición local y pausa los envíos de esa incidencia. La web y la CLI actualizan la versión remota del conflicto al recibir eventos o una instantánea completa del servidor. La CLI permite elegir el servidor, conservar la versión local o combinar campos; la web ofrece esas opciones desde la tarjeta y un formulario de combinación.
 
 ### Prueba reproducible
 
@@ -260,9 +262,10 @@ todos los filtros funcionan sobre los datos locales y siguen disponibles sin con
 En la web, la búsqueda, los filtros de estado y sincronización y el orden se
 guardan en la dirección de la página; puedes guardar o compartir esa vista y
 recorrer los cambios con Atrás y Adelante.
-El botón **Copiar enlace de vista** prepara un enlace para compartir los filtros
-actuales; en escritorio usa la dirección de red del servidor local si está
-activado el acceso desde otros equipos.
+El botón **Compartir vista** abre el menú nativo del dispositivo cuando está
+disponible y conserva la copia del enlace como alternativa; en escritorio usa
+la dirección de red del servidor local si está activado el acceso desde otros
+equipos.
 También se puede filtrar por sincronización para ver conflictos, cambios
 pendientes, eliminaciones pendientes o incidencias ya sincronizadas.
 La lista y el CSV se pueden ordenar por actualización reciente, título o estado;
@@ -283,10 +286,9 @@ de sincronización, siguiendo los filtros activos. En conflictos añade columnas
 con la presencia del registro y el título, descripción, estado y versión del
 servidor para comparar ambas copias. Los nombres de las copias JSON y CSV usan
 la fecha local del dispositivo.
-Cada tarjeta permite copiar un enlace que abre la bitácora con la incidencia
-buscada por su ID; la búsqueda se refleja en la dirección y se puede compartir.
-En conexiones HTTP de la red local, si el navegador restringe el acceso al
-portapapeles, muestra un cuadro para copiar el enlace manualmente.
+Cada tarjeta permite compartir un enlace que abre la bitácora con la incidencia
+buscada por su ID; en dispositivos compatibles abre el menú nativo y, si no
+está disponible, copia el enlace o muestra un cuadro para copiarlo manualmente.
 También se puede duplicar una incidencia: abre un formulario nuevo con sus
 campos precargados y crea un ID independiente al guardar.
 **Exportar copia** descarga un JSON con las incidencias, los cambios pendientes
@@ -410,8 +412,8 @@ También puedes compartir el servidor que inicia la app de escritorio: abre
 **Servidor**, activa **Permitir acceso desde la red local** y usa una de las
 direcciones que muestra para conectar otros navegadores o clientes Tauri. La
 opción queda guardada para el siguiente inicio.
-Al copiar un enlace de incidencia desde el escritorio, la app usa esa dirección
-de red; activa el acceso local antes de compartirlo.
+Al compartir un enlace de incidencia desde el escritorio, la app usa esa
+dirección de red; activa el acceso local antes de compartirlo.
 Al cambiar el servidor, Bitácora reinicia el cursor para descargar una
 instantánea completa. Si hay operaciones pendientes, pide confirmación porque
 se intentarán enviar al servidor seleccionado.

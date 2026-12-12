@@ -33,6 +33,10 @@ ESTADOS_SINCRONIZACION = ("sincronizada", "pendiente", "conflicto", "eliminando"
 ETIQUETAS_ESTADO = {"abierta": "Abierta", "en_curso": "En curso", "cerrada": "Cerrada"}
 TIEMPO_ESPERA_HTTP = 10
 HTTP_REINTENTABLES = frozenset({408, 429, 500, 502, 503, 504})
+AYUDA_BUSQUEDA = (
+    "Busca en IDs, textos locales y la versión del servidor en conflictos; "
+    "ignora mayúsculas y acentos, pero distingue ñ de n."
+)
 
 
 def normalizar_busqueda(texto):
@@ -124,9 +128,14 @@ def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
     ids = set(por_id) | set(pendientes_por_id)
     seleccionados = set()
     for incidencia_id in ids:
-        candidatos = ([por_id[incidencia_id]] if incidencia_id in por_id else [])
         cambios = pendientes_por_id.get(incidencia_id, [])
-        candidatos.extend(fila["cambio"] for fila in cambios)
+        incidencia_local = por_id.get(incidencia_id)
+        if incidencia_local is not None:
+            candidatos = [incidencia_local]
+        elif cambios:
+            candidatos = [cambios[-1]["cambio"]]
+        else:
+            candidatos = []
         candidatos_busqueda = candidatos + [
             fila["conflicto"]["actual"] for fila in cambios
             if fila["conflicto"] and fila["conflicto"].get("actual")
@@ -298,7 +307,14 @@ def exportar_csv(ruta, destino, buscar=None, estado=None, sincronizacion=None, o
     finally:
         if temporal is not None and temporal.exists():
             temporal.unlink()
-    return {"archivo": str(destino), "incidencias": len(filas)}
+    conflictos_exportados = sum(
+        bool(conflictos_por_id.get(incidencia["id"])) for incidencia, _ in filas
+    )
+    return {
+        "archivo": str(destino),
+        "incidencias": len(filas),
+        "conflictos": conflictos_exportados,
+    }
 
 
 def validar_respaldo_cli(datos):
@@ -675,9 +691,17 @@ def guardar_instantanea(db, remotas):
         if remota["id"] in ids:
             raise ValueError("El servidor devolvió incidencias duplicadas en la instantánea")
         ids.add(remota["id"])
-    cola = db.execute("SELECT incidencia_id FROM pendientes").fetchall()
+    cola = db.execute("SELECT orden, incidencia_id, conflicto FROM pendientes").fetchall()
     ids_pendientes = {fila["incidencia_id"] for fila in cola}
-    ids_remotos = {fila["id"] for fila in remotas}
+    remotas_por_id = {fila["id"]: fila for fila in remotas}
+    ids_remotos = set(remotas_por_id)
+    for pendiente in cola:
+        if pendiente["conflicto"] is None:
+            continue
+        conflicto = json.loads(pendiente["conflicto"])
+        conflicto["actual"] = remotas_por_id.get(pendiente["incidencia_id"])
+        db.execute("UPDATE pendientes SET conflicto = ? WHERE orden = ?",
+                   (json.dumps(conflicto), pendiente["orden"]))
     locales = db.execute("SELECT id FROM incidencias").fetchall()
     for local in locales:
         if local["id"] not in ids_remotos and local["id"] not in ids_pendientes:
@@ -761,10 +785,20 @@ def sincronizar_eventos(db, url, cursor):
         if pagina["eventos"] and pagina["eventos"][-1]["cursor"] != pagina["siguiente"]:
             raise ValueError("El servidor devolvió un cursor de eventos incoherente")
         for evento in pagina["eventos"]:
-            pendiente = db.execute(
-                "SELECT 1 FROM pendientes WHERE incidencia_id = ? LIMIT 1", (evento["id"],)
-            ).fetchone()
-            if pendiente:
+            pendientes = db.execute(
+                "SELECT orden, conflicto FROM pendientes WHERE incidencia_id = ?",
+                (evento["id"],),
+            ).fetchall()
+            if pendientes:
+                for pendiente in pendientes:
+                    if pendiente["conflicto"] is None:
+                        continue
+                    conflicto = json.loads(pendiente["conflicto"])
+                    conflicto["actual"] = evento["incidencia"]
+                    db.execute(
+                        "UPDATE pendientes SET conflicto = ? WHERE orden = ?",
+                        (json.dumps(conflicto), pendiente["orden"]),
+                    )
                 continue
             if evento["incidencia"]:
                 guardar(db, evento["incidencia"])
@@ -861,7 +895,7 @@ def main():
     resolutor.add_argument("--descripcion")
     resolutor.add_argument("--estado", choices=ESTADOS)
     listado = comandos.add_parser("listar")
-    listado.add_argument("--buscar", help="ignora mayúsculas y acentos; distingue ñ de n")
+    listado.add_argument("--buscar", help=AYUDA_BUSQUEDA)
     listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     listado.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                          help="filtra por estado de sincronización")
@@ -871,7 +905,7 @@ def main():
     exportar.add_argument("archivo")
     exportar_csv_parser = comandos.add_parser("exportar-csv")
     exportar_csv_parser.add_argument("archivo")
-    exportar_csv_parser.add_argument("--buscar", help="ignora mayúsculas y acentos; distingue ñ de n")
+    exportar_csv_parser.add_argument("--buscar", help=AYUDA_BUSQUEDA)
     exportar_csv_parser.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     exportar_csv_parser.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                                      help="filtra por estado de sincronización")

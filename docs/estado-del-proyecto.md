@@ -47,14 +47,15 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker quedó en la caché `v132` para entregar esos cambios.
 
-En `e0b220b`, **Pruebas Python #39** y **Build Windows MSI #41** terminaron
-correctamente. La primera instalación de prueba del MSI #41 abrió la interfaz,
-pero mostró un error al arrancar el servidor integrado. La investigación
-confirmó que el ejecutable auxiliar funciona de forma independiente y que la
-instalación deja ese archivo junto a la aplicación. El cliente intentaba
-resolverlo únicamente bajo `binaries/`; el código ahora prueba también la ruta
-junto al ejecutable. Hay que generar y abrir un nuevo MSI para validar la
-corrección.
+En `2fbdf86`, **Pruebas Python** y **Build Windows MSI #42** terminaron
+correctamente. La prueba del MSI #41 encontró que el instalador deja
+`bitacora-server.exe` junto a la aplicación, mientras el cliente intentaba
+resolverlo únicamente bajo `binaries/`. Se añadió una ruta alternativa. El MSI
+#42 abrió la aplicación, lanzó su propio servidor en `127.0.0.1:8000` y devolvió
+`/salud` con estado `ok`, versión `1`, e `/incidencias` con una lista vacía.
+Los datos de Tauri se crearon en la carpeta de usuario de Windows aunque el
+instalador se colocó en `%TEMP%`; por ese motivo no se introdujeron incidencias
+de prueba en esta sesión.
 
 ## Comprobaciones manuales realizadas
 
@@ -98,19 +99,14 @@ CI; incrementa la caché del service worker a `v133`.
 
 ## Pendiente para cerrar el alcance inicial
 
-1. **Revalidar el escritorio Windows:** generar el MSI con el ajuste de ruta,
-   confirmar que inicia su servidor local y comprobar la persistencia tras
-   reiniciar. La primera prueba del MSI #41 quedó incompleta: la ventana mostró
-   “No se pudo iniciar el servidor local”. El binario de servidor instalado sí
-   respondió `/salud` con estado `ok`, versión `1`, y `/incidencias` con una
-   lista vacía al ejecutarlo directamente con base y puerto temporales.
-2. **Completar la sesión manual de Windows:** crear una incidencia de prueba,
-   cerrar y abrir la aplicación, reconectar y validar sincronización. La
-   automatización de esta sesión no pudo enviar acciones al escritorio de
-   Windows, así que esos pasos siguen pendientes.
-3. **Probar LAN con un segundo cliente** en una red de confianza. La suite
-   Python no ejecuta la interfaz web ni valida el cliente Windows; seguir
-   [validacion-manual.md](validacion-manual.md).
+1. **Completar la sesión manual de Windows:** crear una incidencia de prueba,
+   cerrar y volver a abrir la aplicación, y confirmar persistencia y
+   sincronización. El MSI #42 ya inicia su servidor local; faltan estas acciones
+   de interfaz porque la automatización del escritorio rechazó los eventos de
+   entrada y la captura de la ventana.
+2. **Probar LAN con un segundo cliente** en una red de confianza. La suite
+   Python no ejecuta la interfaz web ni valida los flujos completos del cliente
+   Windows; seguir [validacion-manual.md](validacion-manual.md).
 
 ## Fuera del prototipo actual
 

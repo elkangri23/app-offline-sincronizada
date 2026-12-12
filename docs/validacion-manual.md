@@ -10,21 +10,27 @@ autenticación de producción, TLS ni despliegue público.
 - Para web, abre la aplicación en dos perfiles de navegador aislados contra el
   mismo servidor de prueba.
 - Para escritorio, descarga el artefacto `bitacora-windows-msi` de la ejecución
-  [Build Windows MSI #41](https://github.com/elkangri23/app-offline-sincronizada/actions/runs/48993582844).
+  [Build Windows MSI #42](https://github.com/elkangri23/app-offline-sincronizada/actions/runs/48995758276).
 - Anota sistema operativo, versión/commit, navegador, acciones realizadas y
   resultado observado. Usa incidencias ficticias.
 
-## Resultado de la prueba de escritorio MSI #41
+## Resultado de la prueba de escritorio MSI #42
 
 - Instalación por usuario en una carpeta temporal: correcta.
-- Apertura de la ventana: correcta.
-- Arranque del servidor integrado: fallido; la interfaz mostró “No se pudo
-  iniciar el servidor local”.
-- Prueba independiente del ejecutable `bitacora-server.exe` con una base
-  temporal: `/salud` devolvió estado `ok`, versión `1`, e `/incidencias`
-  devolvió una lista vacía.
-- Se corrigió el intento de ruta del sidecar en el código; la corrección está
-  pendiente de generar e instalar en un MSI posterior.
+- MSI #41: la ventana abrió, pero el servidor integrado no arrancó porque el
+  empaquetado dejó el sidecar junto al ejecutable y el cliente lo buscaba bajo
+  `binaries/`.
+- MSI #42: tras añadir la ruta alternativa, el proceso de la app lanzó su
+  propio `bitacora-server.exe`; `/salud` devolvió estado `ok`, versión `1`, e
+  `/incidencias` una lista vacía.
+- La interfaz y los datos de Tauri usan la carpeta de usuario de Windows, aun
+  cuando la instalación se dirige a `%TEMP%`. No se creó una incidencia en esta
+  sesión. La lectura automatizada de la interfaz y el envío de eventos de
+  entrada fallaron; por tanto la persistencia tras reiniciar, la cola offline y
+  la sincronización desde la UI siguen sin probarse en el MSI.
+- La instalación temporal se desinstaló al terminar. La carpeta de datos
+  creada durante la prueba permanece en el perfil local, sin incidencias de
+  prueba.
 
 ## Web y sincronización
 

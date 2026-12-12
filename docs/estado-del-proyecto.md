@@ -47,10 +47,10 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker está en la caché `v132` para entregar esos cambios.
 
-Para ese commit, GitHub Actions pasó la suite Python y construyó el MSI de
-Windows correctamente (ejecución **Build Windows MSI #34**). El artefacto
-`bitacora-windows-msi` se generó; falta instalarlo y revisar el comportamiento
-de la aplicación en un equipo Windows.
+En `main`, GitHub Actions pasó **Pruebas Python #34** y construyó el MSI en
+**Build Windows MSI #36**; el artefacto `bitacora-windows-msi` está disponible.
+Falta instalarlo y revisar el comportamiento de la aplicación en un equipo
+Windows.
 
 ## Pendiente para cerrar el alcance inicial
 

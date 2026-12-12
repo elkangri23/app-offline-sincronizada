@@ -77,6 +77,9 @@ se comprobó lo siguiente:
 - Exportar JSON y CSV desde la interfaz web. Restaurar JSON con una operación
   pendiente mientras la app está offline, reconectar y confirmar su envío;
   probar JSON inválido y comprobar que mantiene la incidencia y la cola.
+- Cambiar de servidor con una petición de eventos atrasada: al liberar la
+  respuesta de A después del cambio, no se aplicó su incidencia. El cliente
+  quedó con el cursor `1` y la única incidencia de la instantánea del servidor B.
 - Exportar una copia de cliente con una operación pendiente y restaurarla en
   otra base; confirmar que se conservan ambos. Un JSON inválido se rechaza sin
   sustituir el estado que ya tenía el cliente.
@@ -95,10 +98,7 @@ CI; incrementa la caché del service worker a `v133`.
 1. **Validar el escritorio Windows:** instalar y abrir el MSI, crear una
    incidencia offline, cerrar y volver a abrir, confirmar persistencia local y
    sincronización al reconectar. Probar acceso LAN solo en una red de confianza.
-2. **Completar la carrera de cambio de servidor:** comprobar que una respuesta
-   tardía de la sincronización anterior no modifica la lista del servidor nuevo.
-   La recuperación por cursor y las resoluciones web ya se comprobaron.
-3. **Repetir y anotar las comprobaciones:** seguir
+2. **Repetir y anotar la validación final:** seguir
    [validacion-manual.md](validacion-manual.md). La suite Python no ejecuta la
    interfaz web ni valida el cliente Windows.
 

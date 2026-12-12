@@ -307,6 +307,16 @@ fn iniciar_servidor(
     let archivo_puerto = datos.join("puerto-servidor.txt");
     let _ = fs::remove_file(&archivo_puerto);
     let base_datos = datos.join("servidor.sqlite");
+    let argumentos = [
+        "--db".to_string(),
+        base_datos.to_string_lossy().into_owned(),
+        "--host".to_string(),
+        host.to_string(),
+        "--puerto".to_string(),
+        "8000".to_string(),
+        "--puerto-archivo".to_string(),
+        archivo_puerto.to_string_lossy().into_owned(),
+    ];
     let comando = app
         .shell()
         .sidecar("binaries/bitacora-server")
@@ -314,20 +324,29 @@ fn iniciar_servidor(
             mensaje: error.to_string(),
             proceso: None,
         })?;
-    let (mut eventos, proceso) = comando
-        .arg("--db")
-        .arg(base_datos.to_string_lossy().to_string())
-        .arg("--host")
-        .arg(host)
-        .arg("--puerto")
-        .arg("8000")
-        .arg("--puerto-archivo")
-        .arg(archivo_puerto.to_string_lossy().to_string())
-        .spawn()
-        .map_err(|error| ErrorInicioServidor {
-            mensaje: error.to_string(),
-            proceso: None,
-        })?;
+    let (mut eventos, proceso) = match comando.args(argumentos.clone()).spawn() {
+        Ok(proceso) => proceso,
+        Err(error_ruta_configurada) => {
+            let comando_alternativo = app
+                .shell()
+                .sidecar("bitacora-server")
+                .map_err(|error| ErrorInicioServidor {
+                    mensaje: format!(
+                        "No se pudo resolver el servidor en las rutas configurada y alternativa: {error_ruta_configurada}; {error}"
+                    ),
+                    proceso: None,
+                })?;
+            comando_alternativo
+                .args(argumentos)
+                .spawn()
+                .map_err(|error_ruta_alternativa| ErrorInicioServidor {
+                    mensaje: format!(
+                        "No se pudo iniciar el servidor integrado. Ruta configurada: {error_ruta_configurada}. Ruta alternativa junto a la aplicación: {error_ruta_alternativa}."
+                    ),
+                    proceso: None,
+                })?
+        }
+    };
 
     let salida_reciente = Arc::new(Mutex::new(VecDeque::new()));
     let salida_servidor = Arc::clone(&salida_reciente);

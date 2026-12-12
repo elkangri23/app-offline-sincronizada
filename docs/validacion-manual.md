@@ -10,9 +10,21 @@ autenticación de producción, TLS ni despliegue público.
 - Para web, abre la aplicación en dos perfiles de navegador aislados contra el
   mismo servidor de prueba.
 - Para escritorio, descarga el artefacto `bitacora-windows-msi` de la ejecución
-  [Build Windows MSI #39](https://github.com/elkangri23/app-offline-sincronizada/actions/runs/48974208259).
+  [Build Windows MSI #41](https://github.com/elkangri23/app-offline-sincronizada/actions/runs/48993582844).
 - Anota sistema operativo, versión/commit, navegador, acciones realizadas y
   resultado observado. Usa incidencias ficticias.
+
+## Resultado de la prueba de escritorio MSI #41
+
+- Instalación por usuario en una carpeta temporal: correcta.
+- Apertura de la ventana: correcta.
+- Arranque del servidor integrado: fallido; la interfaz mostró “No se pudo
+  iniciar el servidor local”.
+- Prueba independiente del ejecutable `bitacora-server.exe` con una base
+  temporal: `/salud` devolvió estado `ok`, versión `1`, e `/incidencias`
+  devolvió una lista vacía.
+- Se corrigió el intento de ruta del sidecar en el código; la corrección está
+  pendiente de generar e instalar en un MSI posterior.
 
 ## Web y sincronización
 

@@ -47,11 +47,14 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker quedó en la caché `v132` para entregar esos cambios.
 
-En `26a71ff`, **Pruebas Python #36** y **Build Windows MSI #38** terminaron
-correctamente; el MSI se extrajo en un directorio temporal. La actualización
-documental `f48b750` también pasó **Pruebas Python #37** y **Build Windows MSI
-#39**. Queda pendiente instalar y abrir el MSI para comprobar la app de
-escritorio.
+En `e0b220b`, **Pruebas Python #39** y **Build Windows MSI #41** terminaron
+correctamente. La primera instalación de prueba del MSI #41 abrió la interfaz,
+pero mostró un error al arrancar el servidor integrado. La investigación
+confirmó que el ejecutable auxiliar funciona de forma independiente y que la
+instalación deja ese archivo junto a la aplicación. El cliente intentaba
+resolverlo únicamente bajo `binaries/`; el código ahora prueba también la ruta
+junto al ejecutable. Hay que generar y abrir un nuevo MSI para validar la
+corrección.
 
 ## Comprobaciones manuales realizadas
 
@@ -95,12 +98,19 @@ CI; incrementa la caché del service worker a `v133`.
 
 ## Pendiente para cerrar el alcance inicial
 
-1. **Validar el escritorio Windows:** instalar y abrir el MSI, crear una
-   incidencia offline, cerrar y volver a abrir, confirmar persistencia local y
-   sincronización al reconectar. Probar acceso LAN solo en una red de confianza.
-2. **Repetir y anotar la validación final:** seguir
-   [validacion-manual.md](validacion-manual.md). La suite Python no ejecuta la
-   interfaz web ni valida el cliente Windows.
+1. **Revalidar el escritorio Windows:** generar el MSI con el ajuste de ruta,
+   confirmar que inicia su servidor local y comprobar la persistencia tras
+   reiniciar. La primera prueba del MSI #41 quedó incompleta: la ventana mostró
+   “No se pudo iniciar el servidor local”. El binario de servidor instalado sí
+   respondió `/salud` con estado `ok`, versión `1`, y `/incidencias` con una
+   lista vacía al ejecutarlo directamente con base y puerto temporales.
+2. **Completar la sesión manual de Windows:** crear una incidencia de prueba,
+   cerrar y abrir la aplicación, reconectar y validar sincronización. La
+   automatización de esta sesión no pudo enviar acciones al escritorio de
+   Windows, así que esos pasos siguen pendientes.
+3. **Probar LAN con un segundo cliente** en una red de confianza. La suite
+   Python no ejecuta la interfaz web ni valida el cliente Windows; seguir
+   [validacion-manual.md](validacion-manual.md).
 
 ## Fuera del prototipo actual
 

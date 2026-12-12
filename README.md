@@ -37,6 +37,9 @@ La aplicación no esperará al servidor para confirmar una edición. Cada dispos
 - **Compatibilidad:** los clientes pueden recuperar una instantánea completa
   cuando el servidor no ofrece eventos incrementales o el cursor ya caducó.
 
+El estado detallado, incluidos los cambios aún sin commit y las tareas pendientes
+para cerrar el alcance inicial, está en [docs/estado-del-proyecto.md](docs/estado-del-proyecto.md).
+
 ## Alcance inicial
 
 - Un usuario de prueba y un espacio compartido.
@@ -183,9 +186,9 @@ python3 -m bitacora.servidor --restaurar-respaldo copias/servidor.sqlite --db re
 python3 -m bitacora.servidor --db restaurado.sqlite
 ```
 
-Antes de copiar, la restauración comprueba la integridad SQLite, las tablas y
-columnas necesarias y el contenido de incidencias, eventos y confirmaciones
-idempotentes.
+Al crear y restaurar una copia, Bitácora comprueba la integridad SQLite, las
+tablas, tipos, claves primarias y restricciones necesarias, además del contenido
+de incidencias, eventos y confirmaciones idempotentes.
 
 | Componente | Responsabilidad |
 | --- | --- |

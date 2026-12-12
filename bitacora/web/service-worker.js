@@ -1,5 +1,5 @@
 // Incrementa esta versión cuando cambie alguno de los recursos de ARCHIVOS.
-const CACHE = "bitacora-shell-v126";
+const CACHE = "bitacora-shell-v132";
 const ARCHIVOS = [
   "/", "/app.js", "/styles.css", "/manifest.webmanifest",
   "/icon.svg", "/icon-192.png", "/icon-512.png",

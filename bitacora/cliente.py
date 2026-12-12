@@ -420,6 +420,8 @@ def restaurar_respaldo(ruta, origen):
         raise ValueError("El archivo de respaldo debe ser distinto de la base de datos local")
     try:
         datos = validar_respaldo_cli(json.loads(origen.read_text(encoding="utf-8")))
+    except RecursionError as error:
+        raise ValueError("El archivo de respaldo tiene una estructura demasiado anidada") from error
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise ValueError("El archivo no contiene UTF-8 con JSON válido") from error
 

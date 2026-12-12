@@ -273,14 +273,19 @@ fn esperar_puerto(archivo: &Path) -> Option<Vec<String>> {
     let limite = Instant::now() + Duration::from_secs(8);
     while Instant::now() < limite {
         if let Ok(contenido) = fs::read_to_string(archivo) {
-            if let Ok(puerto) = contenido.trim().parse::<u16>() {
+            let mut lineas = contenido.lines();
+            if let Some(linea_puerto) = lineas.next() {
+                let Ok(puerto) = linea_puerto.trim().parse::<u16>() else {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                };
                 if puerto == 8000 {
                     let direccion = SocketAddr::from(([127, 0, 0, 1], puerto));
                     if TcpStream::connect_timeout(&direccion, Duration::from_millis(100)).is_ok() {
                         return Some(
-                            contenido
-                                .lines()
-                                .skip(1)
+                            lineas
+                                .map(str::trim)
+                                .filter(|ip| !ip.is_empty())
                                 .map(|ip| format!("http://{ip}:{puerto}"))
                                 .collect(),
                         );
@@ -309,7 +314,7 @@ fn iniciar_servidor(
             mensaje: error.to_string(),
             proceso: None,
         })?;
-    let (mut eventos, mut proceso) = comando
+    let (mut eventos, proceso) = comando
         .arg("--db")
         .arg(base_datos.to_string_lossy().to_string())
         .arg("--host")

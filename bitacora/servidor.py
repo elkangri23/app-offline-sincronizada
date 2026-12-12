@@ -63,14 +63,37 @@ def aplicar(ruta, cambio):
         if anterior:
             if anterior["cambio"] != contenido:
                 return 409, {"error": "operacion_reutilizada"}
-            return 200, json.loads(anterior["respuesta"])
+            try:
+                confirmacion = json.loads(anterior["respuesta"])
+                if not isinstance(confirmacion, dict):
+                    raise ValueError
+                if cambio.get("accion") == "eliminar":
+                    if (confirmacion.get("id") != cambio["id"]
+                            or type(confirmacion.get("version")) is not int
+                            or confirmacion["version"] != cambio["version_base"] + 1
+                            or confirmacion.get("eliminada") is not True):
+                        raise ValueError
+                else:
+                    validar_incidencia_persistida(confirmacion)
+                    if (confirmacion["id"] != cambio["id"]
+                            or confirmacion["version"] != cambio["version_base"] + 1):
+                        raise ValueError
+            except (RecursionError, json.JSONDecodeError, TypeError, ValueError):
+                return 500, {"error": "respuesta_idempotente_invalida"}
+            return 200, confirmacion
 
         actual = db.execute(
             "SELECT * FROM incidencias WHERE id = ?", (cambio["id"],)
         ).fetchone()
+        actual = dict(actual) if actual else None
+        if actual:
+            try:
+                validar_incidencia_persistida(actual)
+            except ValueError:
+                return 500, {"error": "incidencia_invalida"}
         version = actual["version"] if actual else 0
         if version != cambio["version_base"]:
-            return 409, {"error": "conflicto_de_version", "actual": dict(actual) if actual else None}
+            return 409, {"error": "conflicto_de_version", "actual": actual}
 
         if cambio.get("accion", "guardar") == "eliminar":
             if actual:
@@ -172,6 +195,9 @@ class API(BaseHTTPRequestHandler):
                 except sqlite3.Error as error:
                     self.responder_error_sqlite(error)
                     return
+                if type(cursor) is not int or not 0 <= cursor < 2**63:
+                    self.responder(500, {"error": "cursor_invalido"})
+                    return
                 self.responder(200, {"cursor": cursor})
                 return
             try:
@@ -188,6 +214,11 @@ class API(BaseHTTPRequestHandler):
                 ) as db:
                     cursor = db.execute("SELECT COALESCE(MAX(cursor), 0) FROM eventos").fetchone()[0]
                     minimo = db.execute("SELECT MIN(cursor) FROM eventos").fetchone()[0]
+                    if (type(cursor) is not int or not 0 <= cursor < 2**63
+                            or (minimo is not None and (type(minimo) is not int
+                                                        or not 1 <= minimo <= cursor))):
+                        self.responder(500, {"error": "cursor_invalido"})
+                        return
                     if desde > cursor or (minimo is not None and desde < minimo - 1):
                         self.responder(409, {"error": "cursor_fuera_de_rango"})
                         return
@@ -199,11 +230,32 @@ class API(BaseHTTPRequestHandler):
             except sqlite3.Error as error:
                 self.responder_error_sqlite(error)
                 return
-            eventos = [{
-                "cursor": fila["cursor"],
-                "id": fila["incidencia_id"],
-                "incidencia": json.loads(fila["incidencia"]) if fila["incidencia"] else None,
-            } for fila in filas]
+            try:
+                eventos = []
+                for fila in filas:
+                    cursor_evento = fila["cursor"]
+                    incidencia_id = fila["incidencia_id"]
+                    if (type(cursor_evento) is not int or not 1 <= cursor_evento <= cursor
+                            or not isinstance(incidencia_id, str)
+                            or str(UUID(incidencia_id)) != incidencia_id):
+                        raise ValueError("El cursor o ID del evento no es válido")
+                    incidencia = (
+                        None if fila["incidencia"] is None else json.loads(fila["incidencia"])
+                    )
+                    if (fila["incidencia"] is not None
+                            and (not isinstance(incidencia, dict)
+                                 or incidencia.get("id") != incidencia_id)):
+                        raise ValueError("El evento no coincide con su incidencia")
+                    if incidencia is not None:
+                        validar_incidencia_persistida(incidencia)
+                    eventos.append({
+                        "cursor": cursor_evento,
+                        "id": incidencia_id,
+                        "incidencia": incidencia,
+                    })
+            except (RecursionError, TypeError, ValueError):
+                self.responder(500, {"error": "evento_invalido"})
+                return
             siguiente = filas[-1]["cursor"] if filas else desde
             self.responder(200, {
                 "eventos": eventos,
@@ -222,6 +274,12 @@ class API(BaseHTTPRequestHandler):
                 filas = [dict(fila) for fila in db.execute("SELECT * FROM incidencias ORDER BY id")]
         except sqlite3.Error as error:
             self.responder_error_sqlite(error)
+            return
+        try:
+            for incidencia in filas:
+                validar_incidencia_persistida(incidencia)
+        except ValueError:
+            self.responder(500, {"error": "incidencia_invalida"})
             return
         self.responder(200, filas)
 
@@ -278,6 +336,8 @@ class API(BaseHTTPRequestHandler):
             return
         try:
             estado, contenido = aplicar(self.server.ruta, json.loads(datos))
+        except RecursionError:
+            estado, contenido = 400, {"error": "json_demasiado_anidado"}
         except ValueError as error:
             estado, contenido = 400, {"error": str(error)}
         except sqlite3.Error as error:
@@ -355,6 +415,59 @@ def crear_respaldo(ruta_db, destino, sobrescribir=False):
     return copiar_base_sqlite(origen, destino, sobrescribir)
 
 
+def validar_esquema_respaldo(db):
+    esquemas = {
+        "incidencias": (
+            ("id", "TEXT"), ("titulo", "TEXT"), ("descripcion", "TEXT"),
+            ("estado", "TEXT"), ("version", "INTEGER"),
+        ),
+        "operaciones": (("id", "TEXT"), ("cambio", "TEXT"), ("respuesta", "TEXT")),
+        "eventos": (("cursor", "INTEGER"), ("incidencia_id", "TEXT"), ("incidencia", "TEXT")),
+    }
+    tablas = {
+        fila[0] for fila in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if not set(esquemas).issubset(tablas):
+        raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+
+    informacion = {
+        tabla: list(db.execute(f"PRAGMA table_info({tabla})"))
+        for tabla in esquemas
+    }
+    if any(tuple((columna[1], columna[2].upper()) for columna in informacion[tabla]) != esquema
+           for tabla, esquema in esquemas.items()):
+        raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+
+    claves_primarias = {
+        "incidencias": ("id",),
+        "operaciones": ("id",),
+        "eventos": ("cursor",),
+    }
+    for tabla, esperadas in claves_primarias.items():
+        actuales = tuple(
+            columna[1] for columna in sorted(informacion[tabla], key=lambda columna: columna[5])
+            if columna[5]
+        )
+        if actuales != esperadas:
+            raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+
+    no_nulas = {
+        "incidencias": ("titulo", "descripcion", "estado", "version"),
+        "operaciones": ("cambio", "respuesta"),
+        "eventos": ("incidencia_id",),
+    }
+    for tabla, nombres in no_nulas.items():
+        columnas = {columna[1]: columna for columna in informacion[tabla]}
+        if any(columnas[nombre][3] != 1 for nombre in nombres):
+            raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+
+    sql_eventos = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'eventos'"
+    ).fetchone()
+    if not sql_eventos or not sql_eventos[0] or "AUTOINCREMENT" not in sql_eventos[0].upper():
+        raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+
+
 def copiar_base_sqlite(origen, destino, sobrescribir):
     destino.parent.mkdir(parents=True, exist_ok=True)
     temporal = None
@@ -365,12 +478,22 @@ def copiar_base_sqlite(origen, destino, sobrescribir):
             temporal = Path(archivo.name)
         with closing(sqlite3.connect(origen)) as db_origen, closing(sqlite3.connect(temporal)) as db_destino:
             db_origen.backup(db_destino)
+            db_destino.row_factory = sqlite3.Row
             integridad = db_destino.execute("PRAGMA integrity_check").fetchone()[0]
             if integridad != "ok":
                 raise sqlite3.DatabaseError(f"La copia no pasó la comprobación de integridad: {integridad}")
+            validar_esquema_respaldo(db_destino)
+            validar_contenido_respaldo(db_destino)
         if destino.exists() and not sobrescribir:
             raise ValueError(f"La base de destino ya existe: {destino}")
-        os.replace(temporal, destino)
+        if sobrescribir:
+            os.replace(temporal, destino)
+        else:
+            try:
+                os.link(temporal, destino)
+            except FileExistsError as error:
+                raise ValueError(f"La base de destino ya existe: {destino}") from error
+            temporal.unlink()
         temporal = None
         return {"archivo": str(destino), "bytes": destino.stat().st_size, "integridad": "ok"}
     finally:
@@ -378,11 +501,12 @@ def copiar_base_sqlite(origen, destino, sobrescribir):
             temporal.unlink()
 
 
-def validar_incidencia_respaldo(incidencia):
+def validar_incidencia_persistida(incidencia):
     if not isinstance(incidencia, dict):
         raise ValueError("El respaldo contiene una incidencia inválida")
     try:
-        if str(UUID(incidencia.get("id", ""))) != incidencia["id"]:
+        incidencia_id = incidencia.get("id")
+        if not isinstance(incidencia_id, str) or str(UUID(incidencia_id)) != incidencia_id:
             raise ValueError
         validar_incidencia(incidencia.get("titulo"), incidencia.get("descripcion"),
                            incidencia.get("estado"))
@@ -393,15 +517,19 @@ def validar_incidencia_respaldo(incidencia):
 
 
 def validar_contenido_respaldo(db):
-    for incidencia in db.execute("SELECT * FROM incidencias"):
-        validar_incidencia_respaldo(dict(incidencia))
+    incidencias_actuales = {
+        incidencia["id"]: dict(incidencia)
+        for incidencia in db.execute("SELECT * FROM incidencias")
+    }
+    for incidencia in incidencias_actuales.values():
+        validar_incidencia_persistida(incidencia)
 
     for operacion in db.execute("SELECT * FROM operaciones"):
         try:
             cambio = json.loads(operacion["cambio"])
             respuesta = json.loads(operacion["respuesta"])
             validar_cambio(cambio)
-        except (json.JSONDecodeError, TypeError, ValueError) as error:
+        except (RecursionError, json.JSONDecodeError, TypeError, ValueError) as error:
             raise ValueError("El respaldo contiene una operación inválida") from error
         if operacion["id"] != cambio["operacion"] or not isinstance(respuesta, dict):
             raise ValueError("El respaldo contiene una operación inválida")
@@ -412,24 +540,41 @@ def validar_contenido_respaldo(db):
                     or respuesta.get("eliminada") is not True):
                 raise ValueError("El respaldo contiene una confirmación inválida")
         else:
-            validar_incidencia_respaldo(respuesta)
+            validar_incidencia_persistida(respuesta)
             if (respuesta["id"] != cambio["id"]
                     or respuesta["version"] != cambio["version_base"] + 1):
                 raise ValueError("El respaldo contiene una confirmación inválida")
 
-    for evento in db.execute("SELECT * FROM eventos"):
+    ultimos_eventos = {}
+    for evento in db.execute("SELECT * FROM eventos ORDER BY cursor"):
         try:
-            if str(UUID(evento["incidencia_id"])) != evento["incidencia_id"]:
+            incidencia_id = evento["incidencia_id"]
+            if (not isinstance(incidencia_id, str)
+                    or str(UUID(incidencia_id)) != incidencia_id):
                 raise ValueError
-            incidencia = json.loads(evento["incidencia"]) if evento["incidencia"] else None
-        except (json.JSONDecodeError, TypeError, ValueError) as error:
+            incidencia = (
+                None if evento["incidencia"] is None else json.loads(evento["incidencia"])
+            )
+        except (RecursionError, json.JSONDecodeError, TypeError, ValueError) as error:
             raise ValueError("El respaldo contiene un evento inválido") from error
         if type(evento["cursor"]) is not int or evento["cursor"] < 1:
             raise ValueError("El respaldo contiene un cursor de eventos inválido")
-        if incidencia is not None:
-            validar_incidencia_respaldo(incidencia)
+        if evento["incidencia"] is not None:
+            if not isinstance(incidencia, dict):
+                raise ValueError("El respaldo contiene un evento inválido")
+            validar_incidencia_persistida(incidencia)
             if incidencia["id"] != evento["incidencia_id"]:
                 raise ValueError("El evento no coincide con la incidencia indicada")
+        ultimos_eventos[incidencia_id] = incidencia
+
+    campos = ("id", "titulo", "descripcion", "estado", "version")
+    for incidencia_id, evento in ultimos_eventos.items():
+        actual = incidencias_actuales.get(incidencia_id)
+        if evento is None:
+            if actual is not None:
+                raise ValueError("Los eventos no coinciden con el estado actual de incidencias")
+        elif actual is None or any(actual[campo] != evento[campo] for campo in campos):
+            raise ValueError("Los eventos no coinciden con el estado actual de incidencias")
 
 
 def restaurar_respaldo(origen, destino):
@@ -443,20 +588,9 @@ def restaurar_respaldo(origen, destino):
         raise ValueError(f"La base de destino ya existe: {destino}; elige una ruta nueva")
     with closing(sqlite3.connect(origen)) as db:
         integridad = db.execute("PRAGMA integrity_check").fetchone()[0]
-        tablas = {fila[0] for fila in db.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
-        esquemas = {
-            "incidencias": ("id", "titulo", "descripcion", "estado", "version"),
-            "operaciones": ("id", "cambio", "respuesta"),
-            "eventos": ("cursor", "incidencia_id", "incidencia"),
-        }
-        columnas = {
-            tabla: tuple(fila[1] for fila in db.execute(f"PRAGMA table_info({tabla})"))
-            for tabla in esquemas
-        }
-    requeridas = {"incidencias", "operaciones", "eventos"}
-    if (integridad != "ok" or not requeridas.issubset(tablas)
-            or any(columnas[tabla] != esquema for tabla, esquema in esquemas.items())):
-        raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+        if integridad != "ok":
+            raise ValueError("El archivo no es un respaldo íntegro y compatible de Bitácora")
+        validar_esquema_respaldo(db)
     with closing(sqlite3.connect(origen)) as db:
         db.row_factory = sqlite3.Row
         validar_contenido_respaldo(db)

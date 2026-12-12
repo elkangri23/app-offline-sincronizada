@@ -31,6 +31,7 @@ const MAX_TIMEOUT_MS = 2_147_000_000;
 const VERSION_API = 1;
 const DB_VERSION = 2;
 const CURSOR_KEY = "cursor-servidor";
+const CURSOR_ORIGIN_KEY = "cursor-servidor-origen";
 const LAST_SYNC_KEY = "ultimo-contacto";
 const MENSAJE_PESTANAS_KEY = "bitacora-mensaje-pestanas";
 const SYNC_LOCK_NAME = "bitacora-sincronizacion";
@@ -218,6 +219,10 @@ function programarReintento(esperaMinima = 0) {
     esperaMinima,
     Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6))),
   );
+
+function origenServidorActual() {
+  return API_BASE || location.origin;
+}
   // Desincroniza los clientes que recuperan la red a la vez.
   const demora = Math.min(
     MAX_TIMEOUT_MS,
@@ -254,6 +259,13 @@ function crearErrorHttp(respuesta, mensaje) {
     }
   }
   return error;
+}
+
+function crearErrorServidorCambiante() {
+  return crearErrorHttp(
+    { status: 503 },
+    "El servidor seleccionado cambió durante la sincronización. Se volverá a intentar.",
+  );
 }
 
 function sincronizarPorAccion() {
@@ -583,7 +595,16 @@ async function importarRespaldo(archivo) {
   if (!archivo) return;
   elementos.importButton.disabled = true;
   try {
-    const datos = validarRespaldo(JSON.parse(await archivo.text()));
+    let contenido;
+    try {
+      contenido = JSON.parse(await archivo.text());
+    } catch (error) {
+      if (error instanceof SyntaxError || error instanceof RangeError) {
+        throw new Error("El archivo no contiene JSON válido o está demasiado anidado.");
+      }
+      throw error;
+    }
+    const datos = validarRespaldo(contenido);
     if (syncInProgress) throw new Error("Espera a que termine la sincronización antes de restaurar.");
     const aceptar = window.confirm(
       `Se reemplazarán los datos locales por ${datos.incidencias.length} incidencias y ${datos.pendientes.length} operaciones pendientes. La cola se sincronizará con el servidor seleccionado. ¿Continuar?`,
@@ -725,6 +746,7 @@ async function obtenerBaseCompartible() {
 }
 
 async function compartirEnlaceIncidencia(id) {
+  elementos.exportStatus.hidden = true;
   let base;
   try {
     base = await obtenerBaseCompartible();
@@ -747,7 +769,11 @@ async function compartirEnlaceIncidencia(id) {
       elementos.exportStatus.hidden = false;
       return;
     } catch (error) {
-      if (error.name === "AbortError") return;
+      if (error.name === "AbortError") {
+        elementos.exportStatus.textContent = "No se compartió el enlace.";
+        elementos.exportStatus.hidden = false;
+        return;
+      }
     }
   }
   try {
@@ -764,6 +790,7 @@ async function compartirEnlaceIncidencia(id) {
 }
 
 async function compartirVista() {
+  elementos.exportStatus.hidden = true;
   try {
     const enlace = new URL("/", await obtenerBaseCompartible());
     enlace.search = location.search;
@@ -779,7 +806,11 @@ async function compartirVista() {
         elementos.exportStatus.hidden = false;
         return;
       } catch (error) {
-        if (error.name === "AbortError") return;
+        if (error.name === "AbortError") {
+          elementos.exportStatus.textContent = "No se compartió el enlace.";
+          elementos.exportStatus.hidden = false;
+          return;
+        }
       }
     }
     try {
@@ -824,9 +855,24 @@ async function reintentarServidorLocal() {
   actualizarEstado("syncing", "Intentando iniciar el servidor local…");
   try {
     const iniciarServidor = () => window.__TAURI__.core.invoke("set_backend_url", { url: "" });
-    API_BASE = navigator.locks?.request
-      ? await navigator.locks.request(SYNC_LOCK_NAME, iniciarServidor)
-      : await iniciarServidor();
+    const baseAnterior = API_BASE;
+    API_BASE = "http://127.0.0.1:8000";
+    try {
+      if (db) await reiniciarCursorServidor();
+      API_BASE = navigator.locks?.request
+        ? await navigator.locks.request(SYNC_LOCK_NAME, iniciarServidor)
+        : await iniciarServidor();
+    } catch (error) {
+      API_BASE = baseAnterior;
+      if (db) {
+        try {
+          await reiniciarCursorServidor();
+        } catch {
+          // Conserva el error original del reinicio del servidor.
+        }
+      }
+      throw error;
+    }
     serverChangeInProgress = false;
     elementos.syncDiagnostics.hidden = true;
     await refrescarCompartirRed();
@@ -1425,7 +1471,38 @@ async function guardarConfiguracionServidor(evento) {
         }
 
         let preferenciaGuardada = true;
-        if (window.__TAURI__?.core?.invoke) {
+        if (servidorCambia) {
+          const esEscritorio = Boolean(window.__TAURI__?.core?.invoke);
+          API_BASE = esEscritorio
+            ? (url || "http://127.0.0.1:8000")
+            : (url && url !== location.origin ? url : "");
+          try {
+            if (db) await reiniciarCursorServidor();
+            else reiniciarCursorAlIniciar = true;
+            if (esEscritorio) {
+              API_BASE = await window.__TAURI__.core.invoke("set_backend_url", { url });
+            } else {
+              const mismaPagina = !url || url === location.origin;
+              preferenciaGuardada = mismaPagina
+                ? borrarPreferencia("bitacora-servidor")
+                : guardarPreferencia("bitacora-servidor", url);
+              API_BASE = mismaPagina ? "" : url;
+            }
+          } catch (error) {
+            API_BASE = baseActual;
+            if (db) {
+              try {
+                await reiniciarCursorServidor();
+              } catch {
+                // Conserva el error original del cambio de servidor.
+              }
+            } else {
+              reiniciarCursorAlIniciar = false;
+            }
+            throw error;
+          }
+          notificarPestanas("servidor-cambio");
+        } else if (window.__TAURI__?.core?.invoke) {
           API_BASE = await window.__TAURI__.core.invoke("set_backend_url", { url });
         } else {
           const mismaPagina = !url || url === location.origin;
@@ -1433,11 +1510,6 @@ async function guardarConfiguracionServidor(evento) {
             ? borrarPreferencia("bitacora-servidor")
             : guardarPreferencia("bitacora-servidor", url);
           API_BASE = mismaPagina ? "" : url;
-        }
-        if (servidorCambia) {
-          if (db) await reiniciarCursorServidor();
-          else reiniciarCursorAlIniciar = true;
-          notificarPestanas("servidor-cambio");
         }
         return { cancelado: false, preferenciaGuardada };
       } finally {
@@ -1549,6 +1621,14 @@ async function guardarFusion(titulo) {
     await terminado;
     throw new Error("El conflicto cambió en otra pestaña. Actualiza la lista antes de combinar.");
   }
+  const versionOriginal = fusionActiva.actual === undefined
+    ? "desconocida" : fusionActiva.actual?.version ?? null;
+  const versionVigente = conflicto.actual === undefined
+    ? "desconocida" : conflicto.actual?.version ?? null;
+  if (versionOriginal !== versionVigente) {
+    await terminado;
+    throw new Error("La versión del servidor cambió durante la combinación. Cierra y vuelve a abrirla.");
+  }
 
   const cambio = {
     operacion: crearUuid(),
@@ -1652,11 +1732,17 @@ async function pedirJson(url, opciones = {}) {
   }
 }
 
-async function guardarConfirmacion(confirmada, filaEnviada) {
-  const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
+async function guardarConfirmacion(confirmada, filaEnviada, origen = origenServidorActual()) {
+  const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
   const pendientes = tx.objectStore("pendientes");
+  const meta = tx.objectStore("meta");
+  const origenActual = await solicitud(meta.get(CURSOR_ORIGIN_KEY));
+  if (origenActual && origenActual !== origen) {
+    await terminado;
+    throw crearErrorServidorCambiante();
+  }
   const pendienteActual = await solicitud(pendientes.get(filaEnviada.orden));
   if (!pendienteActual || !mismoCambio(pendienteActual.cambio, filaEnviada.cambio)) {
     await terminado;
@@ -1683,13 +1769,25 @@ async function guardarConfirmacion(confirmada, filaEnviada) {
   return true;
 }
 
-async function guardarInstantanea(remotas) {
+async function guardarInstantanea(remotas, cursor = null, origen = origenServidorActual()) {
   validarInstantaneaRemota(remotas);
-  const tx = db.transaction(["incidencias", "pendientes"], "readwrite");
+  const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
   const pendientes = tx.objectStore("pendientes");
-  const [cola, locales] = await Promise.all([solicitud(pendientes.getAll()), solicitud(incidencias.getAll())]);
+  const meta = tx.objectStore("meta");
+  const [cola, locales, cursorActual, origenActual] = await Promise.all([
+    solicitud(pendientes.getAll()), solicitud(incidencias.getAll()),
+    solicitud(meta.get(CURSOR_KEY)), solicitud(meta.get(CURSOR_ORIGIN_KEY)),
+  ]);
+  if (origenActual && origenActual !== origen) {
+    await terminado;
+    throw crearErrorServidorCambiante();
+  }
+  if (Number.isSafeInteger(cursor) && Number.isSafeInteger(cursorActual) && cursorActual > cursor) {
+    await terminado;
+    return cursorActual;
+  }
   const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
   const remotasPorId = new Map(remotas.map((fila) => [fila.id, fila]));
   const idsRemotos = new Set(remotasPorId.keys());
@@ -1706,22 +1804,37 @@ async function guardarInstantanea(remotas) {
   for (const remota of remotas) {
     if (!idsConCambios.has(remota.id)) incidencias.put({ ...remota, actualizada: Date.now() });
   }
+  if (Number.isSafeInteger(cursor)) {
+    meta.put(cursor, CURSOR_KEY);
+    meta.put(origen, CURSOR_ORIGIN_KEY);
+  }
   await terminado;
+  return Number.isSafeInteger(cursor) ? cursor : null;
 }
 
 async function leerCursor() {
-  const tx = db.transaction("meta", "readonly");
+  const tx = db.transaction("meta", "readwrite");
   const terminado = transaccionTerminada(tx);
-  const cursor = await solicitud(tx.objectStore("meta").get(CURSOR_KEY));
+  const meta = tx.objectStore("meta");
+  const [cursor, origen] = await Promise.all([
+    solicitud(meta.get(CURSOR_KEY)), solicitud(meta.get(CURSOR_ORIGIN_KEY)),
+  ]);
+  if (origen !== origenServidorActual()) {
+    meta.delete(CURSOR_KEY);
+    meta.put(origenServidorActual(), CURSOR_ORIGIN_KEY);
+    await terminado;
+    return null;
+  }
   await terminado;
   return Number.isSafeInteger(cursor) && cursor >= 0 ? cursor : null;
 }
 
-async function guardarCursor(cursor) {
-  const tx = db.transaction("meta", "readwrite");
+async function comprobarOrigenServidor(origen) {
+  const tx = db.transaction("meta", "readonly");
   const terminado = transaccionTerminada(tx);
-  tx.objectStore("meta").put(cursor, CURSOR_KEY);
+  const actual = await solicitud(tx.objectStore("meta").get(CURSOR_ORIGIN_KEY));
   await terminado;
+  if (actual && actual !== origen) throw crearErrorServidorCambiante();
 }
 
 async function reiniciarCursorServidor() {
@@ -1730,6 +1843,7 @@ async function reiniciarCursorServidor() {
   const terminado = transaccionTerminada(tx);
   const meta = tx.objectStore("meta");
   meta.delete(CURSOR_KEY);
+  meta.put(origenServidorActual(), CURSOR_ORIGIN_KEY);
   meta.delete(LAST_SYNC_KEY);
   await terminado;
   await mostrarUltimoContacto();
@@ -1768,8 +1882,9 @@ async function guardarUltimoContacto() {
   await mostrarUltimoContacto(marca);
 }
 
-async function tomarInstantaneaBase() {
-  const { respuesta: respuestaCursor, cuerpo: estado } = await pedirJson(`${API_BASE}/eventos?solo_cursor=1`);
+async function tomarInstantaneaBase(origen = origenServidorActual(), base = API_BASE) {
+  const { respuesta: respuestaCursor, cuerpo: estado } = await pedirJson(`${base}/eventos?solo_cursor=1`);
+  await comprobarOrigenServidor(origen);
   if (respuestaCursor.status === 404) {
     soporteEventosIncrementales = false;
     return null;
@@ -1781,20 +1896,30 @@ async function tomarInstantaneaBase() {
     throw new Error("El servidor devolvió un cursor de sincronización inválido.");
   }
   soporteEventosIncrementales = true;
-  const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+  const { respuesta, cuerpo } = await pedirJson(`${base}/incidencias`);
+  await comprobarOrigenServidor(origen);
   if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
-  await guardarInstantanea(cuerpo);
-  await guardarCursor(estado.cursor);
-  return estado.cursor;
+  return guardarInstantanea(cuerpo, estado.cursor, origen);
 }
 
-async function guardarEventos(eventos, cursor) {
+async function guardarEventos(eventos, cursor, origen = origenServidorActual()) {
   const tx = db.transaction(["incidencias", "pendientes", "meta"], "readwrite");
   const terminado = transaccionTerminada(tx);
   const incidencias = tx.objectStore("incidencias");
   const pendientes = tx.objectStore("pendientes");
   const meta = tx.objectStore("meta");
-  const cola = await solicitud(pendientes.getAll());
+  const [cola, cursorActual, origenActual] = await Promise.all([
+    solicitud(pendientes.getAll()), solicitud(meta.get(CURSOR_KEY)),
+    solicitud(meta.get(CURSOR_ORIGIN_KEY)),
+  ]);
+  if (origenActual && origenActual !== origen) {
+    await terminado;
+    throw crearErrorServidorCambiante();
+  }
+  if (Number.isSafeInteger(cursorActual) && cursorActual > cursor) {
+    await terminado;
+    return cursorActual;
+  }
   const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
   let marcaActualizacion = Date.now();
   for (const evento of eventos) {
@@ -1817,14 +1942,17 @@ async function guardarEventos(eventos, cursor) {
     }
   }
   meta.put(cursor, CURSOR_KEY);
+  meta.put(origen, CURSOR_ORIGIN_KEY);
   await terminado;
+  return cursor;
 }
 
-async function sincronizarEventos(cursor) {
+async function sincronizarEventos(cursor, origen = origenServidorActual(), base = API_BASE) {
   let desde = cursor;
   let reiniciado = false;
   while (true) {
-    const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/eventos?desde=${desde}&limite=500`);
+    const { respuesta, cuerpo } = await pedirJson(`${base}/eventos?desde=${desde}&limite=500`);
+    await comprobarOrigenServidor(origen);
     if (respuesta.status === 404) {
       soporteEventosIncrementales = false;
       return null;
@@ -1832,9 +1960,9 @@ async function sincronizarEventos(cursor) {
     soporteEventosIncrementales = true;
     if (respuesta.status === 409 && cuerpo?.error === "cursor_fuera_de_rango") {
       if (!reiniciado) {
-        const base = await tomarInstantaneaBase();
-        if (base === null) return null;
-        desde = base;
+        const baseRecuperada = await tomarInstantaneaBase(origen, base);
+        if (baseRecuperada === null) return null;
+        desde = baseRecuperada;
         reiniciado = true;
         continue;
       }
@@ -1877,8 +2005,7 @@ async function sincronizarEventos(cursor) {
       && cuerpo.eventos[cuerpo.eventos.length - 1].cursor !== cuerpo.siguiente) {
       throw new Error("El servidor devolvió un cursor de eventos incoherente.");
     }
-    await guardarEventos(cuerpo.eventos, cuerpo.siguiente);
-    desde = cuerpo.siguiente;
+    desde = await guardarEventos(cuerpo.eventos, cuerpo.siguiente, origen);
     if (cuerpo.completo) return desde;
   }
 }
@@ -2027,17 +2154,20 @@ async function ejecutarSincronizacion() {
   let incidenciaEnCurso = null;
   try {
     await actualizarServidorSeleccionado();
+    const baseServidor = API_BASE;
+    const origenServidor = origenServidorActual();
     let cursor = await leerCursor();
     if (cursor === null) {
-      cursor = await tomarInstantaneaBase();
+      cursor = await tomarInstantaneaBase(origenServidor, baseServidor);
       instantaneaTomada = cursor !== null;
     } else {
-      cursor = await sincronizarEventos(cursor);
+      cursor = await sincronizarEventos(cursor, origenServidor, baseServidor);
     }
     if (cursor === null && !instantaneaTomada) {
-      const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+      const { respuesta, cuerpo } = await pedirJson(`${baseServidor}/incidencias`);
+      await comprobarOrigenServidor(origenServidor);
       if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo consultar el servidor.");
-      await guardarInstantanea(cuerpo);
+      await guardarInstantanea(cuerpo, null, origenServidor);
       instantaneaTomada = true;
     }
 
@@ -2058,16 +2188,23 @@ async function ejecutarSincronizacion() {
       if (bloqueadas.has(id)) continue;
 
       incidenciaEnCurso = id;
-      const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/cambios`, {
+      const { respuesta, cuerpo } = await pedirJson(`${baseServidor}/cambios`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(fila.cambio),
       });
+      await comprobarOrigenServidor(origenServidor);
       if (respuesta.status === 409) {
         const conflicto = validarConflictoRemoto(cuerpo, id);
-        const tx = db.transaction("pendientes", "readwrite");
+        const tx = db.transaction(["pendientes", "meta"], "readwrite");
         const terminado = transaccionTerminada(tx);
         const almacen = tx.objectStore("pendientes");
+        const meta = tx.objectStore("meta");
+        const origenActual = await solicitud(meta.get(CURSOR_ORIGIN_KEY));
+        if (origenActual && origenActual !== origenServidor) {
+          await terminado;
+          throw crearErrorServidorCambiante();
+        }
         const actual = await solicitud(almacen.get(fila.orden));
         if (actual && mismoCambio(actual.cambio, fila.cambio)) {
           almacen.put({ ...actual, conflicto });
@@ -2079,17 +2216,20 @@ async function ejecutarSincronizacion() {
         throw crearErrorHttp(respuesta, cuerpo?.error || `El servidor respondió ${respuesta.status}.`);
       } else {
         validarConfirmacionRemota(cuerpo, fila.cambio);
-        await guardarConfirmacion(cuerpo, fila);
+        await guardarConfirmacion(cuerpo, fila, origenServidor);
         huboCambiosEnviados = true;
         incidenciaEnCurso = null;
       }
     }
 
-    if (cursor !== null && huboCambiosEnviados) cursor = await sincronizarEventos(cursor);
+    if (cursor !== null && huboCambiosEnviados) {
+      cursor = await sincronizarEventos(cursor, origenServidor, baseServidor);
+    }
     if (cursor === null && !instantaneaTomada) {
-      const { respuesta, cuerpo } = await pedirJson(`${API_BASE}/incidencias`);
+      const { respuesta, cuerpo } = await pedirJson(`${baseServidor}/incidencias`);
+      await comprobarOrigenServidor(origenServidor);
       if (!respuesta.ok) throw crearErrorHttp(respuesta, "No se pudo actualizar la bitácora.");
-      await guardarInstantanea(cuerpo);
+      await guardarInstantanea(cuerpo, null, origenServidor);
       instantaneaTomada = true;
     }
     await guardarUltimoContacto();

@@ -45,33 +45,54 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - El cliente de escritorio interpreta por separado el puerto y las direcciones
   LAN que publica el servidor.
 - Los importadores presentan un error comprensible para JSON excesivamente
-  anidado; el service worker está en la caché `v132` para entregar esos cambios.
+  anidado; el service worker quedó en la caché `v132` para entregar esos cambios.
 
-En `main`, GitHub Actions pasó **Pruebas Python #34** y construyó el MSI en
-**Build Windows MSI #36**; el artefacto `bitacora-windows-msi` está disponible.
-Falta instalarlo y revisar el comportamiento de la aplicación en un equipo
-Windows.
+La revisión del commit `b44de00` confirmó **Pruebas Python #35** y
+**Build Windows MSI #37** completados correctamente. El artefacto
+`bitacora-windows-msi` está disponible. Falta instalarlo y revisar el
+comportamiento de la aplicación en un equipo Windows.
+
+## Comprobaciones manuales realizadas
+
+En una sesión de navegador con dos perfiles aislados y una base SQLite temporal
+se comprobó lo siguiente:
+
+- Crear una incidencia sin conexión, conservarla en el cliente y sincronizarla
+  automáticamente al recuperar la red.
+- Propagar cambios entre dos clientes y detectar una edición concurrente cuando
+  el segundo cliente vuelve a conectarse.
+- Abrir la resolución manual, combinar ambas versiones y sincronizar la
+  incidencia resultante.
+- Detectar una eliminación hecha desde una versión antigua del cliente, mostrar
+  la versión actual del servidor y resolver el conflicto conservando esa
+  versión.
+
+La validación también encontró y corrigió una referencia fuera de alcance a
+`origenServidorActual`, que impedía iniciar la sincronización. La corrección se
+ha comprobado en el navegador. El cambio está pendiente de commit y de volver a
+pasar CI; incrementa la caché del service worker a `v133`.
 
 ## Pendiente para cerrar el alcance inicial
 
-1. **Verificar el flujo extremo a extremo:** trabajar sin conexión desde web y
-   escritorio, cerrar y volver a abrir, reconectar y confirmar que cliente y
-   servidor convergen sin perder la cola.
-2. **Comprobar conflictos con varios clientes:** edición simultánea, eliminación
-   concurrente, resolución local/remota/combinada y continuidad de incidencias
-   independientes.
-3. **Validar recuperación del historial:** dejar caducar un cursor y confirmar
-   que la instantánea recupera el estado; repetir con varias pestañas y al
-   cambiar de servidor durante una sincronización.
+1. **Completar el flujo extremo a extremo:** cerrar y volver a abrir la web sin
+   conexión y verificar la cola persistida. Repetir el ciclo desde el escritorio.
+2. **Completar la matriz de conflictos:** comprobar la resolución local y la
+   continuidad de incidencias independientes junto con los casos de edición,
+   combinación y borrado ya verificados.
+3. **Validar recuperación del historial y selección de servidor:** forzar la
+   caducidad del cursor, confirmar la recuperación por instantánea y comprobar
+   cambios de servidor mientras hay una sincronización en curso. La carrera de
+   respuestas tardías entre pestañas también queda pendiente de una comprobación
+   manual específica.
 4. **Validar copias de principio a fin:** crear, restaurar y volver a abrir
    respaldos del servidor y del cliente, incluyendo destino existente y archivo
    incompatible.
 5. **Verificar el MSI en Windows:** instalar el artefacto generado, arrancarlo
    sin conexión, confirmar persistencia en la carpeta de datos y comprobar el
    acceso LAN en una red de confianza.
-6. **Completar la validación de la web:** cubrir el uso de interfaz y las
-   carreras entre pestañas; la suite Python actual no comprueba directamente
-   esos casos.
+6. **Formalizar la validación web:** convertir las comprobaciones manuales de
+   interfaz y carreras en una guía repetible o automatización; la suite Python
+   actual no ejecuta la interfaz web.
 
 ## Fuera del prototipo actual
 

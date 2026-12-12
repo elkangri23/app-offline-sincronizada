@@ -46,6 +46,11 @@ let API_BASE = (
     ? "http://127.0.0.1:8000"
     : "")
 ).replace(/\/$/, "");
+
+function origenServidorActual() {
+  return API_BASE || location.origin;
+}
+
 const ESTADOS = { abierta: "Abierta", en_curso: "En curso", cerrada: "Cerrada" };
 
 const elementos = {
@@ -219,10 +224,6 @@ function programarReintento(esperaMinima = 0) {
     esperaMinima,
     Math.min(60_000, 1_000 * (2 ** Math.min(reintentosFallidos, 6))),
   );
-
-function origenServidorActual() {
-  return API_BASE || location.origin;
-}
   // Desincroniza los clientes que recuperan la red a la vez.
   const demora = Math.min(
     MAX_TIMEOUT_MS,

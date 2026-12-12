@@ -37,10 +37,19 @@ HTTP_REINTENTABLES = frozenset({408, 429, 500, 502, 503, 504})
 
 def normalizar_busqueda(texto):
     descompuesto = unicodedata.normalize("NFD", str(texto).casefold())
-    return "".join(
-        caracter for caracter in descompuesto
-        if unicodedata.category(caracter) != "Mn"
-    )
+    caracteres = []
+    for caracter in descompuesto:
+        if unicodedata.category(caracter) == "Mn":
+            if caracter == "\u0303" and caracteres and caracteres[-1] == "n":
+                caracteres[-1] = "ñ"
+            continue
+        caracteres.append(caracter)
+    return "".join(caracteres)
+
+
+def clave_orden_titulo(titulo):
+    # En el alfabeto español, ñ va después de n y antes de o.
+    return normalizar_busqueda(titulo).replace("ñ", "n~")
 
 
 def editar(ruta, titulo, descripcion="", estado="abierta", incidencia_id=None):
@@ -80,14 +89,14 @@ def clasificar_sincronizacion(incidencia, pendientes):
 
 def ordenar_incidencias(incidencias, orden):
     if orden == "titulo":
-        return sorted(incidencias, key=lambda item: (normalizar_busqueda(item["titulo"]), item["id"]))
+        return sorted(incidencias, key=lambda item: (clave_orden_titulo(item["titulo"]), item["id"]))
     if orden == "titulo-desc":
         por_id = sorted(incidencias, key=lambda item: item["id"])
-        return sorted(por_id, key=lambda item: normalizar_busqueda(item["titulo"]), reverse=True)
+        return sorted(por_id, key=lambda item: clave_orden_titulo(item["titulo"]), reverse=True)
     if orden == "estado":
         return sorted(incidencias, key=lambda item: (
             normalizar_busqueda(ETIQUETAS_ESTADO[item["estado"]]),
-            normalizar_busqueda(item["titulo"]), item["id"],
+            clave_orden_titulo(item["titulo"]), item["id"],
         ))
     return sorted(incidencias, key=lambda item: item["id"])
 
@@ -118,20 +127,24 @@ def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
         candidatos = ([por_id[incidencia_id]] if incidencia_id in por_id else [])
         cambios = pendientes_por_id.get(incidencia_id, [])
         candidatos.extend(fila["cambio"] for fila in cambios)
+        candidatos_busqueda = candidatos + [
+            fila["conflicto"]["actual"] for fila in cambios
+            if fila["conflicto"] and fila["conflicto"].get("actual")
+        ]
         if sincronizacion and clasificar_sincronizacion(
             por_id.get(incidencia_id), cambios,
         ) != sincronizacion:
             continue
-        if any(
-            (
-                not criterio
-                or criterio in normalizar_busqueda(
-                    f"{incidencia_id} {item.get('titulo', '')} {item.get('descripcion', '')}"
-                )
+        coincide_busqueda = not criterio or any(
+            criterio in normalizar_busqueda(
+                f"{incidencia_id} {item.get('titulo', '')} {item.get('descripcion', '')}"
             )
-            and (estado is None or item.get("estado") == estado)
-            for item in candidatos
-        ):
+            for item in candidatos_busqueda
+        )
+        coincide_estado = estado is None or any(
+            item.get("estado") == estado for item in candidatos
+        )
+        if coincide_busqueda and coincide_estado:
             seleccionados.add(incidencia_id)
 
     return {
@@ -204,9 +217,18 @@ def exportar_csv(ruta, destino, buscar=None, estado=None, sincronizacion=None, o
         cambios_por_id.setdefault(fila["cambio"]["id"], []).append(fila)
 
     filas = []
+    versiones_remotas = {}
+    conflictos_por_id = {}
     for incidencia_id in dict.fromkeys([*por_id, *cambios_por_id]):
         incidencia = por_id.get(incidencia_id)
         cambios = cambios_por_id.get(incidencia_id, [])
+        conflictos_por_id[incidencia_id] = next((
+            fila["conflicto"] for fila in cambios if fila["conflicto"]
+        ), None)
+        versiones_remotas[incidencia_id] = next((
+            fila["conflicto"]["actual"] for fila in cambios
+            if fila["conflicto"] and fila["conflicto"].get("actual")
+        ), None)
         if incidencia is None:
             cambio = cambios[-1]["cambio"]
             incidencia = {
@@ -242,12 +264,30 @@ def exportar_csv(ruta, destino, buscar=None, estado=None, sincronizacion=None, o
         ) as archivo:
             temporal = Path(archivo.name)
             escritor = csv.writer(archivo, lineterminator="\r\n")
-            escritor.writerow(("ID", "Título", "Descripción", "Estado", "Versión", "Sincronización"))
+            escritor.writerow((
+                "ID", "Título", "Descripción", "Estado", "Versión", "Sincronización",
+                "Registro en servidor", "Título del servidor", "Descripción del servidor",
+                "Estado del servidor", "Versión del servidor",
+            ))
             for incidencia, estado_sync in filas:
+                remota = versiones_remotas.get(incidencia["id"])
+                conflicto = conflictos_por_id.get(incidencia["id"])
+                if conflicto is None:
+                    registro_remoto = ""
+                elif "actual" not in conflicto:
+                    registro_remoto = "Desconocido"
+                else:
+                    registro_remoto = "Disponible" if remota else "Eliminado"
                 valores = (
                     incidencia["id"], incidencia["titulo"], incidencia["descripcion"],
                     dict(abierta="Abierta", en_curso="En curso", cerrada="Cerrada")[incidencia["estado"]],
                     incidencia["version"], estado_sync,
+                    registro_remoto,
+                    remota["titulo"] if remota else "",
+                    remota["descripcion"] if remota else "",
+                    dict(abierta="Abierta", en_curso="En curso", cerrada="Cerrada")[remota["estado"]]
+                    if remota else "",
+                    remota["version"] if remota else "",
                 )
                 escritor.writerow([
                     f"'{valor}" if isinstance(valor, str)
@@ -821,7 +861,7 @@ def main():
     resolutor.add_argument("--descripcion")
     resolutor.add_argument("--estado", choices=ESTADOS)
     listado = comandos.add_parser("listar")
-    listado.add_argument("--buscar", help="busca sin distinguir mayúsculas ni tildes")
+    listado.add_argument("--buscar", help="ignora mayúsculas y acentos; distingue ñ de n")
     listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     listado.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                          help="filtra por estado de sincronización")
@@ -831,7 +871,7 @@ def main():
     exportar.add_argument("archivo")
     exportar_csv_parser = comandos.add_parser("exportar-csv")
     exportar_csv_parser.add_argument("archivo")
-    exportar_csv_parser.add_argument("--buscar", help="busca sin distinguir mayúsculas ni tildes")
+    exportar_csv_parser.add_argument("--buscar", help="ignora mayúsculas y acentos; distingue ñ de n")
     exportar_csv_parser.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     exportar_csv_parser.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                                      help="filtra por estado de sincronización")

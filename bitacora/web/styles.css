@@ -14,6 +14,7 @@
 .load-more-control{display:flex;justify-content:center;margin-top:18px}
 .connection.error .connection-dot{background:#bd6c54;box-shadow:0 0 0 3px #f1dfd7}
 .conflict-remote{margin:8px 0 10px;padding:10px 11px;border:1px solid #ead8cd;border-radius:7px;background:#fffaf6}
+.conflict-search-match{margin:0 0 8px;color:#7d6258;font-size:10px;line-height:1.45}
 .conflict-remote-top{display:flex;align-items:center;justify-content:space-between;gap:8px}
 .conflict-remote .conflict-remote-label{color:#7d6258;font-size:10px}
 .conflict-remote h4{margin:8px 0 4px;color:#3f3834;font-size:12px;line-height:1.4;overflow-wrap:anywhere}
@@ -35,7 +36,7 @@
 .filter-empty-state{padding:38px 20px;text-align:center}
 .filter-empty-state h3{margin:0 0 6px;color:#42564a;font-size:14px}
 .filter-empty-state p{margin:0;color:#849087;font-size:12px}
-.filter-empty-state .button{margin-top:14px}
+.empty-state #clear-filters-empty{margin-top:8px}
 .state-summary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;padding-top:14px}
 .state-summary[hidden]{display:none}
 .state-summary-chip{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;border:1px solid #e1e5de;border-radius:8px;background:#fffefa;color:#66736b;font:600 11px 'DM Sans',sans-serif;cursor:pointer}

@@ -75,6 +75,8 @@ const elementos = {
   stateFilter: document.querySelector("#state-filter"),
   syncFilter: document.querySelector("#sync-filter"),
   sortFilter: document.querySelector("#sort-filter"),
+  clearFiltersResultsButton: document.querySelector("#clear-filters-results"),
+  clearFiltersEmptyButton: document.querySelector("#clear-filters-empty"),
   csvExportButton: document.querySelector("#csv-export-button"),
   loadMoreButton: document.querySelector("#load-more-button"),
   lastSync: document.querySelector("#last-sync"),
@@ -670,7 +672,8 @@ function ordenarIncidencias(incidencias) {
 }
 
 function normalizarTextoBusqueda(texto) {
-  return String(texto).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+  return String(texto).toLocaleLowerCase("es").normalize("NFD")
+    .replace(/n\u0303/g, "ñ").replace(/[\u0300-\u036f]/g, "");
 }
 
 function filtrarIncidencias(incidencias, pendientesPorId) {
@@ -678,13 +681,16 @@ function filtrarIncidencias(incidencias, pendientesPorId) {
   const estadoSeleccionado = elementos.stateFilter.value;
   const sincronizacionSeleccionada = elementos.syncFilter.value;
   return incidencias.filter((incidencia) => {
+    const cambios = pendientesPorId.get(incidencia.id) || [];
+    const remota = cambios.find((fila) => fila.conflicto?.actual)?.conflicto.actual;
     const texto = normalizarTextoBusqueda(
-      `${incidencia.id}\n${incidencia.titulo}\n${incidencia.descripcion || ""}`,
+      `${incidencia.id}\n${incidencia.titulo}\n${incidencia.descripcion || ""}`
+      + `${remota ? `\n${remota.titulo}\n${remota.descripcion || ""}` : ""}`,
     );
     return (!consulta || texto.includes(consulta))
       && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado)
       && (!sincronizacionSeleccionada
-        || clasificarSincronizacion(incidencia, pendientesPorId.get(incidencia.id) || [])
+        || clasificarSincronizacion(incidencia, cambios)
           === sincronizacionSeleccionada);
   });
 }
@@ -888,19 +894,32 @@ async function exportarCsv() {
     const pendientesPorId = agruparPendientes(pendientes);
     const visibles = filtrarIncidencias(ordenarIncidencias(filasIncidencias), pendientesPorId);
     const filas = visibles.map((incidencia) => {
+      const cambios = pendientesPorId.get(incidencia.id) || [];
+      const conflicto = cambios.find((fila) => fila.conflicto)?.conflicto;
+      const remota = conflicto?.actual;
+      const registroRemoto = !conflicto ? ""
+        : conflicto.actual === undefined ? "Desconocido"
+          : remota ? "Disponible" : "Eliminado";
       return [
         incidencia.id,
         incidencia.titulo,
         incidencia.descripcion,
         ESTADOS[incidencia.estado] || incidencia.estado,
         incidencia.version,
-        ETIQUETAS_SINCRONIZACION[clasificarSincronizacion(
-          incidencia, pendientesPorId.get(incidencia.id) || [],
-        )],
+        ETIQUETAS_SINCRONIZACION[clasificarSincronizacion(incidencia, cambios)],
+        registroRemoto,
+        remota?.titulo || "",
+        remota?.descripcion || "",
+        remota ? ESTADOS[remota.estado] || remota.estado : "",
+        remota?.version ?? "",
       ];
     });
     const contenido = [
-      ["ID", "Título", "Descripción", "Estado", "Versión", "Sincronización"],
+      [
+        "ID", "Título", "Descripción", "Estado", "Versión", "Sincronización",
+        "Registro en servidor", "Título del servidor", "Descripción del servidor",
+        "Estado del servidor", "Versión del servidor",
+      ],
       ...filas,
     ].map((fila) => fila.map(campoCsv).join(",")).join("\r\n");
     const archivo = new Blob(["\uFEFF", contenido], { type: "text/csv;charset=utf-8" });
@@ -958,6 +977,8 @@ async function dibujar(notificarOtrasPestanas = false, incidenciaId = null, sust
   elementos.filterEmptyState.hidden = incidencias.length === 0 || visibles.length !== 0;
   const mostradas = Math.min(visibles.length, limiteIncidenciasVisibles);
   const hayFiltros = Boolean(consulta || estadoSeleccionado || syncSeleccionada);
+  elementos.clearFiltersResultsButton.hidden = !hayFiltros;
+  elementos.clearFiltersEmptyButton.hidden = !hayFiltros;
   elementos.issueCount.textContent = mostradas < visibles.length
     ? `Mostrando ${mostradas} de ${visibles.length} ${hayFiltros ? "resultados" : "incidencias"}`
     : hayFiltros
@@ -1029,6 +1050,20 @@ function crearTarjeta(incidencia, cambios) {
 function crearPanelConflicto(incidencia, conflicto) {
   const panel = crear("div", "conflict-box");
   const esEliminacion = incidencia.eliminando;
+  const consulta = normalizarTextoBusqueda(elementos.searchInput.value.trim());
+  if (consulta && conflicto.actual) {
+    const textoLocal = normalizarTextoBusqueda(
+      `${incidencia.id} ${incidencia.titulo} ${incidencia.descripcion || ""}`,
+    );
+    const textoServidor = normalizarTextoBusqueda(
+      `${conflicto.actual.titulo} ${conflicto.actual.descripcion || ""}`,
+    );
+    if (!textoLocal.includes(consulta) && textoServidor.includes(consulta)) {
+      panel.append(crear(
+        "p", "conflict-search-match", "La búsqueda coincide con la versión del servidor mostrada abajo.",
+      ));
+    }
+  }
   panel.append(crear("strong", "", esEliminacion
     ? "La incidencia cambió en otro dispositivo mientras se eliminaba"
     : "Esta incidencia también cambió en otro dispositivo"));
@@ -1771,6 +1806,11 @@ function actualizarEstado(estado, detalle = "") {
     elementos.connectionLabel.textContent = "Servidor conectado";
     elementos.syncTitle.textContent = "Todo está sincronizado";
     elementos.syncDetail.textContent = detalle || "Las incidencias de este dispositivo están al día.";
+  } else if (estado === "pending") {
+    elementos.connection.classList.add("online");
+    elementos.connectionLabel.textContent = "Servidor conectado";
+    elementos.syncTitle.textContent = "Quedan cambios por sincronizar";
+    elementos.syncDetail.textContent = detalle || "Tus cambios siguen guardados aquí y se enviarán automáticamente.";
   } else if (estado === "syncing") {
     elementos.connectionLabel.textContent = "Sincronizando";
     elementos.syncTitle.textContent = "Sincronizando cambios…";
@@ -1895,7 +1935,6 @@ async function ejecutarSincronizacion() {
 
     const cola = (await leerTodo("pendientes")).sort((a, b) => a.orden - b.orden);
     const bloqueadas = new Set();
-    let hayConflicto = false;
     for (const [indice, fila] of cola.entries()) {
       const pendienteActual = await leerPendiente(fila.orden);
       if (!pendienteActual || !mismoCambio(pendienteActual.cambio, fila.cambio)) continue;
@@ -1906,7 +1945,6 @@ async function ejecutarSincronizacion() {
       const id = fila.cambio.id;
       if (fila.conflicto) {
         bloqueadas.add(id);
-        hayConflicto = true;
         continue;
       }
       if (bloqueadas.has(id)) continue;
@@ -1926,7 +1964,6 @@ async function ejecutarSincronizacion() {
         if (actual && mismoCambio(actual.cambio, fila.cambio)) {
           almacen.put({ ...actual, conflicto });
           bloqueadas.add(id);
-          hayConflicto = true;
         }
         await terminado;
         incidenciaEnCurso = null;
@@ -1947,14 +1984,11 @@ async function ejecutarSincronizacion() {
       await guardarInstantanea(cuerpo);
       instantaneaTomada = true;
     }
-    const restantes = await leerTodo("pendientes");
-    hayConflicto = hayConflicto || restantes.some((fila) => fila.conflicto);
     await guardarUltimoContacto();
     reintentosFallidos = 0;
     reintentoServidorHasta = 0;
     sincronizacionPausadaPorError = false;
     incidenciaPausadaPorError = null;
-    actualizarEstado(hayConflicto ? "conflict" : "online");
   } catch (error) {
     const codigoHttp = Number.isInteger(error?.status) ? error.status : 0;
     reintentoAutomatico = error instanceof TypeError || error?.name === "AbortError"
@@ -1974,18 +2008,39 @@ async function ejecutarSincronizacion() {
     syncInProgress = false;
     elementos.syncButton.disabled = false;
     elementos.syncProgress.hidden = true;
-    await dibujar(true);
-    const restantes = await leerTodo("pendientes");
-    const hayConflicto = restantes.some((fila) => fila.conflicto);
-    if (reintentoAutomatico && navigator.onLine) {
-      programarReintento(esperaMinimaReintento);
-    } else if (!falloPermanente && restantes.length && !hayConflicto) {
-      reintentosFallidos = 0;
-      programarReintento();
-    } else if (!restantes.length && !hayConflicto) {
-      limpiarReintento(true);
+    try {
+      await dibujar(true);
+      const restantes = await leerTodo("pendientes");
+      const conflictosRestantes = restantes.filter((fila) => fila.conflicto).length;
+      const hayConflicto = conflictosRestantes > 0;
+      if (!falloPermanente && !reintentoAutomatico) {
+        if (hayConflicto) {
+          const detalleConflictos = conflictosRestantes === 1
+            ? "1 incidencia necesita una decisión. Tus cambios locales siguen guardados."
+            : `${conflictosRestantes} incidencias necesitan una decisión. Tus cambios locales siguen guardados.`;
+          actualizarEstado("conflict", detalleConflictos);
+        } else if (restantes.length) {
+          const detallePendientes = restantes.length === 1
+            ? "1 cambio pendiente sigue guardado en este dispositivo; se volverá a enviar automáticamente."
+            : `${restantes.length} cambios pendientes siguen guardados en este dispositivo; se volverán a enviar automáticamente.`;
+          actualizarEstado("pending", detallePendientes);
+        } else {
+          actualizarEstado("online");
+        }
+      }
+      if (reintentoAutomatico && navigator.onLine) {
+        programarReintento(esperaMinimaReintento);
+      } else if (!falloPermanente && restantes.length && !hayConflicto) {
+        reintentosFallidos = 0;
+        programarReintento();
+      } else if (!restantes.length && !hayConflicto) {
+        limpiarReintento(true);
+      }
+    } catch (error) {
+      actualizarEstado("error", error.message || "No se pudo actualizar la lista local tras sincronizar.");
+    } finally {
+      programarActualizacionRemota();
     }
-    programarActualizacionRemota();
   }
 }
 
@@ -2111,15 +2166,18 @@ window.addEventListener("popstate", () => {
   limiteIncidenciasVisibles = 50;
   dibujar().catch((error) => actualizarEstado("error", error.message));
 });
-document.querySelector("#clear-filters").addEventListener("click", () => {
+async function limpiarFiltros() {
   limiteIncidenciasVisibles = 50;
   elementos.searchInput.value = "";
   elementos.stateFilter.value = "";
   elementos.syncFilter.value = "";
   actualizarFiltrosEnUrl(true);
-  dibujar();
-  elementos.searchInput.focus();
-});
+  await dibujar();
+  if (elementos.listTools.hidden) document.querySelector("#empty-new-button").focus();
+  else elementos.searchInput.focus();
+}
+elementos.clearFiltersResultsButton.addEventListener("click", limpiarFiltros);
+elementos.clearFiltersEmptyButton.addEventListener("click", limpiarFiltros);
 document.querySelector("#server-settings-button").addEventListener("click", abrirConfiguracionServidor);
 elementos.dismissUpdateButton.addEventListener("click", () => {
   elementos.updateNotice.hidden = true;

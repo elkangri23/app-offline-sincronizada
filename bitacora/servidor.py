@@ -122,11 +122,11 @@ class API(BaseHTTPRequestHandler):
         for nombre, valor in (cabeceras or {}).items():
             self.send_header(nombre, valor)
         self.permitir_origen_tauri()
-        self.end_headers()
         try:
+            self.end_headers()
             self.wfile.write(datos)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # El cambio puede estar confirmado aunque el cliente ya no reciba la respuesta.
+        except OSError:
+            # La operación puede haberse completado aunque el cliente no reciba la respuesta.
             self.close_connection = True
 
     def do_GET(self):
@@ -149,8 +149,11 @@ class API(BaseHTTPRequestHandler):
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("Referrer-Policy", "no-referrer")
-            self.end_headers()
-            self.wfile.write(datos)
+            try:
+                self.end_headers()
+                self.wfile.write(datos)
+            except OSError:
+                self.close_connection = True
             return
         if ruta == "/salud":
             self.responder(200, {
@@ -223,15 +226,30 @@ class API(BaseHTTPRequestHandler):
 
     def do_POST(self):
         if urlsplit(self.path).path != "/cambios":
-            self.responder(404, {"error": "ruta_desconocida"})
+            self.close_connection = True
+            self.responder(
+                404, {"error": "ruta_desconocida"}, {"Connection": "close"},
+            )
+            return
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection = True
+            self.responder(
+                400, {"error": "longitud_invalida"}, {"Connection": "close"},
+            )
             return
         try:
             longitud = int(self.headers.get("Content-Length", 0))
         except ValueError:
-            self.responder(400, {"error": "longitud_invalida"})
+            self.close_connection = True
+            self.responder(
+                400, {"error": "longitud_invalida"}, {"Connection": "close"},
+            )
             return
         if longitud <= 0:
-            self.responder(400, {"error": "cuerpo_vacio"})
+            self.close_connection = True
+            self.responder(
+                400, {"error": "cuerpo_vacio"}, {"Connection": "close"},
+            )
             return
         if longitud > 65536:
             self.close_connection = True
@@ -247,7 +265,18 @@ class API(BaseHTTPRequestHandler):
             )
             return
         try:
-            estado, contenido = aplicar(self.server.ruta, json.loads(self.rfile.read(longitud)))
+            datos = self.rfile.read(longitud)
+        except OSError:
+            self.close_connection = True
+            return
+        if len(datos) != longitud:
+            self.close_connection = True
+            self.responder(
+                400, {"error": "cuerpo_incompleto"}, {"Connection": "close"},
+            )
+            return
+        try:
+            estado, contenido = aplicar(self.server.ruta, json.loads(datos))
         except ValueError as error:
             estado, contenido = 400, {"error": str(error)}
         except sqlite3.Error as error:
@@ -277,7 +306,10 @@ class API(BaseHTTPRequestHandler):
         permitido = self.permitir_origen_tauri()
         if not permitido:
             self.send_header("Content-Length", "0")
-        self.end_headers()
+        try:
+            self.end_headers()
+        except OSError:
+            self.close_connection = True
 
 
 def crear_servidor(ruta, puerto=8000, manejador=API, host="127.0.0.1"):

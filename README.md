@@ -103,12 +103,16 @@ python3 -m bitacora.cliente --db beto-demo.sqlite guardar "La conexión se corta
 python3 -m bitacora.cliente --db ana-demo.sqlite sincronizar --url http://127.0.0.1:8100
 python3 -m bitacora.cliente --db beto-demo.sqlite sincronizar --url http://127.0.0.1:8100
 python3 -m bitacora.cliente --db beto-demo.sqlite listar --sincronizacion conflicto
+python3 -m bitacora.cliente --db beto-demo.sqlite listar --buscar "Revisar cable" --sincronizacion conflicto
+python3 -m bitacora.cliente --db beto-demo.sqlite exportar-csv beto-conflictos.csv --buscar "Revisar cable" --sincronizacion conflicto
 python3 -m bitacora.cliente --db beto-demo.sqlite resolver 11111111-1111-4111-8111-111111111111 --usar combinar --titulo "Revisar cable: la conexión se corta al mover el portátil" --estado en_curso
 python3 -m bitacora.cliente --db beto-demo.sqlite sincronizar --url http://127.0.0.1:8100
 python3 -m bitacora.cliente --db ana-demo.sqlite sincronizar --url http://127.0.0.1:8100
 ```
 
 El último comando de cada cliente deja ambas bases con la versión combinada.
+La búsqueda `Revisar cable` encuentra el conflicto por el título de Ana, aunque
+la copia local de Beto tenga otro título; el CSV exporta ambas versiones.
 Para repetir el ejemplo con el mismo servidor, usa otro UUID.
 
 Para sincronizar con otro servidor, usa `sincronizar --url
@@ -150,9 +154,12 @@ instantánea del servidor seleccionado. Exige `--confirmar` porque elimina el
 estado actual del cliente antes de cargar el respaldo.
 `exportar-csv` genera un CSV que puede abrirse en una hoja de cálculo y admite
 los mismos filtros `--buscar`, `--estado` y `--sincronizacion` que `listar`.
+En las incidencias en conflicto incluye columnas para comparar la versión local
+con el título, descripción, estado y versión actuales del servidor.
 Ambos comandos aceptan `--orden id`, `--orden titulo`, `--orden titulo-desc`
 o `--orden estado`; el orden también se aplica a las filas del CSV y funciona
-sin conexión. La búsqueda y el orden por título ignoran mayúsculas y tildes.
+sin conexión. La búsqueda y el orden por título ignoran mayúsculas y acentos,
+pero mantienen la diferencia entre `n` y `ñ`.
 `exportar`, `exportar-csv` y los respaldos del servidor crean las carpetas de
 destino que aún no existan.
 
@@ -194,7 +201,10 @@ y columnas necesarias sean compatibles con Bitácora.
 - `GET /eventos?solo_cursor=1` devuelve el cursor actual. `GET /eventos?desde=N&limite=500` entrega cambios en orden, con el cursor siguiente y el indicador de última página. Los clientes hacen una instantánea al inicializar o si el cursor deja de ser válido; después aplican solo los eventos nuevos, incluidas las eliminaciones.
 - El servidor conserva los 10 000 eventos más recientes en SQLite. Si un cliente lleva tanto tiempo desconectado que su cursor ya no está en el historial, recibe una respuesta para tomar una nueva instantánea y continuar desde el cursor actual. Las claves de idempotencia se conservan en la tabla de operaciones para aceptar reintentos tardíos.
 - `POST /cambios` recibe `operacion` (UUID estable del envío), `id` (UUID de la incidencia), `titulo`, `descripcion`, `estado` y `version_base` (0 al crear). Devuelve la incidencia confirmada con HTTP 200. Un reenvío idéntico devuelve la confirmación guardada, incluso tras reiniciar el servidor. Una versión base obsoleta devuelve HTTP 409 con la incidencia actual.
-- El servidor limita cada cuerpo de cambio a 65 536 bytes; rechaza longitudes inválidas o vacías con HTTP 400 y cuerpos mayores con HTTP 413.
+- El servidor limita cada cuerpo de cambio a 65 536 bytes; rechaza longitudes
+  inválidas, cuerpos vacíos o `Transfer-Encoding` con HTTP 400. Cierra la
+  conexión si el cuerpo está incompleto y no procesa ese cambio. Los cuerpos
+  mayores reciben HTTP 413.
 - `POST /cambios` requiere `Content-Type: application/json` (se admite un parámetro de codificación); otros tipos reciben HTTP 415.
 - Si el cliente se desconecta después de que el servidor guarde un cambio, el servidor cierra la respuesta fallida y la siguiente petición con el mismo UUID recupera la confirmación guardada sin repetir el cambio.
 - Para eliminar, el mismo contrato acepta `accion: "eliminar"`. El servidor elimina la incidencia solo si coincide `version_base`, y guarda la confirmación idempotente para tolerar reenvíos. Las ediciones concurrentes devuelven HTTP 409 y quedan visibles para resolverlas desde el cliente web.
@@ -243,7 +253,9 @@ Al procesar una cola, la tarjeta de sincronización indica el cambio que está r
 El pie de la página muestra cuándo fue el último contacto correcto con el
 servidor y conserva esa hora al reiniciar el navegador.
 La web y `listar --buscar` permiten buscar por ID, título o descripción sin
-distinguir mayúsculas ni tildes, y filtrar por estado;
+distinguir mayúsculas ni acentos; `n` y `ñ` se consideran letras distintas.
+Cuando hay un conflicto, la búsqueda también incluye el título y la descripción
+de la versión del servidor. También se puede filtrar por estado;
 todos los filtros funcionan sobre los datos locales y siguen disponibles sin conexión.
 En la web, la búsqueda, los filtros de estado y sincronización y el orden se
 guardan en la dirección de la página; puedes guardar o compartir esa vista y
@@ -264,10 +276,13 @@ su lista cuando otra cambia los datos locales; en navegadores sin canal entre
 pestañas, la app usa los eventos del almacenamiento local como alternativa.
 Un resumen muestra los totales por estado; sus contadores aplican el filtro con
 un clic.
-Cuando no hay coincidencias, **Limpiar filtros** restablece todos los controles.
+Con filtros activos, **Limpiar filtros** aparece junto a los controles o en el
+estado vacío y restablece búsqueda y estado; el orden seleccionado se conserva.
 **Exportar CSV** descarga las incidencias visibles con sus versiones y estado
-de sincronización, siguiendo los filtros activos. Los nombres de las copias JSON
-y CSV usan la fecha local del dispositivo.
+de sincronización, siguiendo los filtros activos. En conflictos añade columnas
+con la presencia del registro y el título, descripción, estado y versión del
+servidor para comparar ambas copias. Los nombres de las copias JSON y CSV usan
+la fecha local del dispositivo.
 Cada tarjeta permite copiar un enlace que abre la bitácora con la incidencia
 buscada por su ID; la búsqueda se refleja en la dirección y se puede compartir.
 En conexiones HTTP de la red local, si el navegador restringe el acceso al

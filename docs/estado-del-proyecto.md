@@ -47,10 +47,11 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker quedó en la caché `v132` para entregar esos cambios.
 
-En el commit `26a71ff`, **Pruebas Python #36** y **Build Windows MSI #38**
-terminaron correctamente. El artefacto `bitacora-windows-msi` está disponible.
-Se extrajo en un directorio temporal con `msiexec /a`, pero queda pendiente
-instalarlo y revisar el comportamiento de la aplicación en Windows.
+En `26a71ff`, **Pruebas Python #36** y **Build Windows MSI #38** terminaron
+correctamente; el MSI se extrajo en un directorio temporal. La actualización
+documental `f48b750` también pasó **Pruebas Python #37** y **Build Windows MSI
+#39**. Queda pendiente instalar y abrir el MSI para comprobar la app de
+escritorio.
 
 ## Comprobaciones manuales realizadas
 
@@ -68,6 +69,14 @@ se comprobó lo siguiente:
 - Detectar una eliminación hecha desde una versión antigua del cliente, mostrar
   la versión actual del servidor y resolver el conflicto conservando esa
   versión.
+- Conservar la edición local tras un conflicto, sincronizarla como nueva versión
+  y comprobar que una incidencia independiente no cambia.
+- Caducar un cursor de eventos en una base temporal: la web recibió el `409`,
+  tomó una instantánea completa y guardó el cursor `10002` sin perder la
+  incidencia.
+- Exportar JSON y CSV desde la interfaz web. Restaurar JSON con una operación
+  pendiente mientras la app está offline, reconectar y confirmar su envío;
+  probar JSON inválido y comprobar que mantiene la incidencia y la cola.
 - Exportar una copia de cliente con una operación pendiente y restaurarla en
   otra base; confirmar que se conservan ambos. Un JSON inválido se rechaza sin
   sustituir el estado que ya tenía el cliente.
@@ -83,27 +92,15 @@ CI; incrementa la caché del service worker a `v133`.
 
 ## Pendiente para cerrar el alcance inicial
 
-1. **Completar el flujo de escritorio:** instalar la MSI, crear una incidencia
-   sin conexión, cerrar y volver a abrir la aplicación, reconectar y verificar
-   convergencia con el servidor.
-2. **Completar la matriz de conflictos:** comprobar la resolución local y la
-   continuidad de incidencias independientes junto con los casos de edición,
-   combinación y borrado ya verificados.
-3. **Validar recuperación del historial y selección de servidor:** forzar la
-   caducidad del cursor, confirmar la recuperación por instantánea y comprobar
-   cambios de servidor mientras hay una sincronización en curso. La carrera de
-   respuestas tardías entre pestañas también queda pendiente de una comprobación
-   manual específica.
-4. **Completar copias desde la interfaz web:** exportar/importar JSON y CSV y
-   confirmar que JSON inválido no altera los datos. Las copias del cliente y
-   servidor por CLI, los destinos existentes y los respaldos incompatibles ya
-   se comprobaron manualmente.
-5. **Verificar el MSI en Windows:** instalar el artefacto generado, arrancarlo
-   sin conexión, confirmar persistencia en la carpeta de datos y comprobar el
-   acceso LAN en una red de confianza.
-6. **Completar la validación de interfaz y carreras:** seguir la guía
-   [validacion-manual.md](validacion-manual.md). La suite Python actual no
-   ejecuta la interfaz web.
+1. **Validar el escritorio Windows:** instalar y abrir el MSI, crear una
+   incidencia offline, cerrar y volver a abrir, confirmar persistencia local y
+   sincronización al reconectar. Probar acceso LAN solo en una red de confianza.
+2. **Completar la carrera de cambio de servidor:** comprobar que una respuesta
+   tardía de la sincronización anterior no modifica la lista del servidor nuevo.
+   La recuperación por cursor y las resoluciones web ya se comprobaron.
+3. **Repetir y anotar las comprobaciones:** seguir
+   [validacion-manual.md](validacion-manual.md). La suite Python no ejecuta la
+   interfaz web ni valida el cliente Windows.
 
 ## Fuera del prototipo actual
 

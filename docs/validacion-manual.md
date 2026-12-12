@@ -10,7 +10,7 @@ autenticación de producción, TLS ni despliegue público.
 - Para web, abre la aplicación en dos perfiles de navegador aislados contra el
   mismo servidor de prueba.
 - Para escritorio, descarga el artefacto `bitacora-windows-msi` de la ejecución
-  [Build Windows MSI #38](https://github.com/elkangri23/app-offline-sincronizada/actions/runs/48973302927).
+  [Build Windows MSI #39](https://github.com/elkangri23/app-offline-sincronizada/actions/runs/48974208259).
 - Anota sistema operativo, versión/commit, navegador, acciones realizadas y
   resultado observado. Usa incidencias ficticias.
 

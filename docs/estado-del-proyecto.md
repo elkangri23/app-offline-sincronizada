@@ -47,10 +47,10 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker quedó en la caché `v132` para entregar esos cambios.
 
-La revisión del commit `b44de00` confirmó **Pruebas Python #35** y
-**Build Windows MSI #37** completados correctamente. El artefacto
-`bitacora-windows-msi` está disponible. Falta instalarlo y revisar el
-comportamiento de la aplicación en un equipo Windows.
+En el commit `26a71ff`, **Pruebas Python #36** y **Build Windows MSI #38**
+terminaron correctamente. El artefacto `bitacora-windows-msi` está disponible.
+Se extrajo en un directorio temporal con `msiexec /a`, pero queda pendiente
+instalarlo y revisar el comportamiento de la aplicación en Windows.
 
 ## Comprobaciones manuales realizadas
 
@@ -59,6 +59,8 @@ se comprobó lo siguiente:
 
 - Crear una incidencia sin conexión, conservarla en el cliente y sincronizarla
   automáticamente al recuperar la red.
+- Recargar la web sin conexión, conservar una edición y confirmar que al volver
+  la red se sincroniza automáticamente.
 - Propagar cambios entre dos clientes y detectar una edición concurrente cuando
   el segundo cliente vuelve a conectarse.
 - Abrir la resolución manual, combinar ambas versiones y sincronizar la
@@ -66,16 +68,24 @@ se comprobó lo siguiente:
 - Detectar una eliminación hecha desde una versión antigua del cliente, mostrar
   la versión actual del servidor y resolver el conflicto conservando esa
   versión.
+- Exportar una copia de cliente con una operación pendiente y restaurarla en
+  otra base; confirmar que se conservan ambos. Un JSON inválido se rechaza sin
+  sustituir el estado que ya tenía el cliente.
+- Crear una copia SQLite del servidor, restaurarla en una base nueva y arrancar
+  el servidor restaurado; su API devolvió la incidencia y versión guardadas.
+  También se comprobó que no se sobrescribe un destino existente y que una
+  base incompatible no crea el archivo de destino.
 
 La validación también encontró y corrigió una referencia fuera de alcance a
 `origenServidorActual`, que impedía iniciar la sincronización. La corrección se
-ha comprobado en el navegador. El cambio está pendiente de commit y de volver a
-pasar CI; incrementa la caché del service worker a `v133`.
+comprobó en el navegador, se integró en `26a71ff` y pasó ambas ejecuciones de
+CI; incrementa la caché del service worker a `v133`.
 
 ## Pendiente para cerrar el alcance inicial
 
-1. **Completar el flujo extremo a extremo:** cerrar y volver a abrir la web sin
-   conexión y verificar la cola persistida. Repetir el ciclo desde el escritorio.
+1. **Completar el flujo de escritorio:** instalar la MSI, crear una incidencia
+   sin conexión, cerrar y volver a abrir la aplicación, reconectar y verificar
+   convergencia con el servidor.
 2. **Completar la matriz de conflictos:** comprobar la resolución local y la
    continuidad de incidencias independientes junto con los casos de edición,
    combinación y borrado ya verificados.
@@ -84,15 +94,16 @@ pasar CI; incrementa la caché del service worker a `v133`.
    cambios de servidor mientras hay una sincronización en curso. La carrera de
    respuestas tardías entre pestañas también queda pendiente de una comprobación
    manual específica.
-4. **Validar copias de principio a fin:** crear, restaurar y volver a abrir
-   respaldos del servidor y del cliente, incluyendo destino existente y archivo
-   incompatible.
+4. **Completar copias desde la interfaz web:** exportar/importar JSON y CSV y
+   confirmar que JSON inválido no altera los datos. Las copias del cliente y
+   servidor por CLI, los destinos existentes y los respaldos incompatibles ya
+   se comprobaron manualmente.
 5. **Verificar el MSI en Windows:** instalar el artefacto generado, arrancarlo
    sin conexión, confirmar persistencia en la carpeta de datos y comprobar el
    acceso LAN en una red de confianza.
-6. **Formalizar la validación web:** convertir las comprobaciones manuales de
-   interfaz y carreras en una guía repetible o automatización; la suite Python
-   actual no ejecuta la interfaz web.
+6. **Completar la validación de interfaz y carreras:** seguir la guía
+   [validacion-manual.md](validacion-manual.md). La suite Python actual no
+   ejecuta la interfaz web.
 
 ## Fuera del prototipo actual
 

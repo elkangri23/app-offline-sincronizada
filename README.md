@@ -37,8 +37,9 @@ La aplicación no esperará al servidor para confirmar una edición. Cada dispos
 - **Compatibilidad:** los clientes pueden recuperar una instantánea completa
   cuando el servidor no ofrece eventos incrementales o el cursor ya caducó.
 
-El estado detallado, incluidos los cambios aún sin commit y las tareas pendientes
-para cerrar el alcance inicial, está en [docs/estado-del-proyecto.md](docs/estado-del-proyecto.md).
+El estado y los pendientes para cerrar el alcance inicial están en
+[docs/estado-del-proyecto.md](docs/estado-del-proyecto.md). La guía para repetir
+las comprobaciones está en [docs/validacion-manual.md](docs/validacion-manual.md).
 
 ## Alcance inicial
 

@@ -47,9 +47,10 @@ Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker está en la caché `v132` para entregar esos cambios.
 
-La suite Python de GitHub Actions pasó para ese commit. El flujo de build MSI
-está en curso; hasta que termine, la generación del instalador no se considera
-verificada.
+Para ese commit, GitHub Actions pasó la suite Python y construyó el MSI de
+Windows correctamente (ejecución **Build Windows MSI #34**). El artefacto
+`bitacora-windows-msi` se generó; falta instalarlo y revisar el comportamiento
+de la aplicación en un equipo Windows.
 
 ## Pendiente para cerrar el alcance inicial
 
@@ -65,13 +66,12 @@ verificada.
 4. **Validar copias de principio a fin:** crear, restaurar y volver a abrir
    respaldos del servidor y del cliente, incluyendo destino existente y archivo
    incompatible.
-5. **Verificar el MSI en Windows:** instalarlo, arrancarlo sin conexión,
-   confirmar persistencia en la carpeta de datos y comprobar el acceso LAN en
-   una red de confianza. El flujo de CI construye el instalador, pero hace falta
-   validar el paquete generado en un equipo Windows.
-6. **Completar la validación automatizada:** confirmar el resultado del build
-   MSI de CI y ampliar la cobertura de interfaz web y carreras entre pestañas;
-   el flujo Python actual no cubre directamente esos casos.
+5. **Verificar el MSI en Windows:** instalar el artefacto generado, arrancarlo
+   sin conexión, confirmar persistencia en la carpeta de datos y comprobar el
+   acceso LAN en una red de confianza.
+6. **Completar la validación de la web:** cubrir el uso de interfaz y las
+   carreras entre pestañas; la suite Python actual no comprueba directamente
+   esos casos.
 
 ## Fuera del prototipo actual
 

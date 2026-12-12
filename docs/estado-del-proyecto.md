@@ -30,11 +30,9 @@ funciones que están en el repositorio de las verificaciones pendientes.
 - **Automatización existente:** GitHub Actions contiene un flujo de pruebas
   Python y otro que construye el instalador MSI de Windows.
 
-## Cambios recientes aún sin commit
+## Cambios recientes integrados
 
-El árbol de trabajo contiene cambios pendientes en `README.md`,
-`bitacora/cliente.py`, `bitacora/servidor.py`, `bitacora/web/app.js`,
-`bitacora/web/service-worker.js` y `desktop/src-tauri/src/main.rs`.
+Los siguientes cambios están incluidos en el commit `22c7058` de `main`:
 
 - Se endureció la validación del servidor para incidencias, eventos, respuestas
   idempotentes y copias SQLite (tipos de columna, claves primarias, campos
@@ -49,8 +47,9 @@ El árbol de trabajo contiene cambios pendientes en `README.md`,
 - Los importadores presentan un error comprensible para JSON excesivamente
   anidado; el service worker está en la caché `v132` para entregar esos cambios.
 
-Estas modificaciones tienen comprobaciones estáticas de sintaxis/formato, pero
-siguen sin commit. En esta sesión no se ejecutó la suite de pruebas.
+La suite Python de GitHub Actions pasó para ese commit. El flujo de build MSI
+está en curso; hasta que termine, la generación del instalador no se considera
+verificada.
 
 ## Pendiente para cerrar el alcance inicial
 
@@ -70,9 +69,9 @@ siguen sin commit. En esta sesión no se ejecutó la suite de pruebas.
    confirmar persistencia en la carpeta de datos y comprobar el acceso LAN en
    una red de confianza. El flujo de CI construye el instalador, pero hace falta
    validar el paquete generado en un equipo Windows.
-6. **Cerrar la revisión automatizada:** ejecutar el flujo Python de CI y revisar
-   los resultados del build MSI. La cobertura automatizada actual no comprueba
-   directamente la interfaz web ni los casos de carrera entre pestañas.
+6. **Completar la validación automatizada:** confirmar el resultado del build
+   MSI de CI y ampliar la cobertura de interfaz web y carreras entre pestañas;
+   el flujo Python actual no cubre directamente esos casos.
 
 ## Fuera del prototipo actual
 

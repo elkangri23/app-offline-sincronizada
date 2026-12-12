@@ -74,6 +74,43 @@ python3 -m bitacora.cliente --db otro.sqlite sincronizar
 python3 -m bitacora.cliente --db otro.sqlite listar
 ```
 
+### Reproducir un conflicto entre dos clientes
+
+Abre tres terminales. El ejemplo usa bases separadas y el puerto `8100` para
+no mezclar los datos con el servidor habitual. En la primera terminal, inicia
+un servidor nuevo:
+
+```bash
+python3 -m bitacora.servidor --db demo-servidor.sqlite --puerto 8100
+```
+
+En la segunda terminal, Ana crea una incidencia y sincroniza. En la tercera,
+Beto descarga esa versión:
+
+```bash
+python3 -m bitacora.cliente --db ana-demo.sqlite guardar "Revisar conexión de red" --id 11111111-1111-4111-8111-111111111111
+python3 -m bitacora.cliente --db ana-demo.sqlite sincronizar --url http://127.0.0.1:8100
+python3 -m bitacora.cliente --db beto-demo.sqlite sincronizar --url http://127.0.0.1:8100
+```
+
+Ahora ambos clientes editan su copia sin sincronizar. Ana publica primero;
+cuando Beto intenta publicar su edición basada en la versión anterior, verá el
+conflicto y podrá combinar los cambios:
+
+```bash
+python3 -m bitacora.cliente --db ana-demo.sqlite guardar "Revisar cable de red" --id 11111111-1111-4111-8111-111111111111
+python3 -m bitacora.cliente --db beto-demo.sqlite guardar "La conexión se corta al mover el portátil" --id 11111111-1111-4111-8111-111111111111
+python3 -m bitacora.cliente --db ana-demo.sqlite sincronizar --url http://127.0.0.1:8100
+python3 -m bitacora.cliente --db beto-demo.sqlite sincronizar --url http://127.0.0.1:8100
+python3 -m bitacora.cliente --db beto-demo.sqlite listar --sincronizacion conflicto
+python3 -m bitacora.cliente --db beto-demo.sqlite resolver 11111111-1111-4111-8111-111111111111 --usar combinar --titulo "Revisar cable: la conexión se corta al mover el portátil" --estado en_curso
+python3 -m bitacora.cliente --db beto-demo.sqlite sincronizar --url http://127.0.0.1:8100
+python3 -m bitacora.cliente --db ana-demo.sqlite sincronizar --url http://127.0.0.1:8100
+```
+
+El último comando de cada cliente deja ambas bases con la versión combinada.
+Para repetir el ejemplo con el mismo servidor, usa otro UUID.
+
 Para sincronizar con otro servidor, usa `sincronizar --url
 https://servidor:8000`. La URL debe ser un origen HTTP o HTTPS, sin credenciales,
 ruta, consulta ni fragmento.
@@ -115,7 +152,7 @@ estado actual del cliente antes de cargar el respaldo.
 los mismos filtros `--buscar`, `--estado` y `--sincronizacion` que `listar`.
 Ambos comandos aceptan `--orden id`, `--orden titulo`, `--orden titulo-desc`
 o `--orden estado`; el orden también se aplica a las filas del CSV y funciona
-sin conexión.
+sin conexión. La búsqueda y el orden por título ignoran mayúsculas y tildes.
 `exportar`, `exportar-csv` y los respaldos del servidor crean las carpetas de
 destino que aún no existan.
 
@@ -205,8 +242,15 @@ Al enviar una cola de cambios, la tarjeta también muestra su progreso.
 Al procesar una cola, la tarjeta de sincronización indica el cambio que está revisando.
 El pie de la página muestra cuándo fue el último contacto correcto con el
 servidor y conserva esa hora al reiniciar el navegador.
-La lista permite buscar por ID, título o descripción y filtrar por estado;
+La web y `listar --buscar` permiten buscar por ID, título o descripción sin
+distinguir mayúsculas ni tildes, y filtrar por estado;
 todos los filtros funcionan sobre los datos locales y siguen disponibles sin conexión.
+En la web, la búsqueda, los filtros de estado y sincronización y el orden se
+guardan en la dirección de la página; puedes guardar o compartir esa vista y
+recorrer los cambios con Atrás y Adelante.
+El botón **Copiar enlace de vista** prepara un enlace para compartir los filtros
+actuales; en escritorio usa la dirección de red del servidor local si está
+activado el acceso desde otros equipos.
 También se puede filtrar por sincronización para ver conflictos, cambios
 pendientes, eliminaciones pendientes o incidencias ya sincronizadas.
 La lista y el CSV se pueden ordenar por actualización reciente, título o estado;

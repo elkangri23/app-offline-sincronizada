@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 25228)
-Total output lines: 2150
-
 function leerPreferencia(clave) {
   try {
     return localStorage.getItem(clave);
@@ -112,6 +109,7 @@ const elementos = {
 let db;
 let reiniciarCursorAlIniciar = false;
 let limiteIncidenciasVisibles = 50;
+let versionDibujo = 0;
 let solicitudInstalacion = null;
 let canalActualizaciones = null;
 function conectarCanalActualizaciones() {
@@ -671,12 +669,18 @@ function ordenarIncidencias(incidencias) {
   return ordenadas.sort((a, b) => (b.actualizada || 0) - (a.actualizada || 0) || porTitulo(a, b));
 }
 
+function normalizarTextoBusqueda(texto) {
+  return String(texto).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLocaleLowerCase("es");
+}
+
 function filtrarIncidencias(incidencias, pendientesPorId) {
-  const consulta = elementos.searchInput.value.trim().toLocaleLowerCase("es");
+  const consulta = normalizarTextoBusqueda(elementos.searchInput.value.trim());
   const estadoSeleccionado = elementos.stateFilter.value;
   const sincronizacionSeleccionada = elementos.syncFilter.value;
   return incidencias.filter((incidencia) => {
-    const texto = `${incidencia.id}\n${incidencia.titulo}\n${incidencia.descripcion || ""}`.toLocaleLowerCase("es");
+    const texto = normalizarTextoBusqueda(
+      `${incidencia.id}\n${incidencia.titulo}\n${incidencia.descripcion || ""}`,
+    );
     return (!consulta || texto.includes(consulta))
       && (!estadoSeleccionado || incidencia.estado === estadoSeleccionado)
       && (!sincronizacionSeleccionada
@@ -685,23 +689,28 @@ function filtrarIncidencias(incidencias, pendientesPorId) {
   });
 }
 
+async function obtenerBaseCompartible() {
+  const base = new URL(API_BASE || location.origin);
+  const host = base.hostname.replace(/^\[|\]$/g, "");
+  if (window.__TAURI__?.core?.invoke && ["127.0.0.1", "localhost", "::1"].includes(host)) {
+    if (!esServidorLocalIntegrado(API_BASE)) {
+      throw new Error("El servidor seleccionado solo usa una dirección local y no se puede compartir por red.");
+    }
+    const estado = interpretarEstadoRed(
+      await window.__TAURI__.core.invoke("backend_lan_status"),
+    );
+    if (!estado.activo || !estado.direcciones.length) {
+      throw new Error("Activa el acceso desde la red local en Servidor para compartir enlaces.");
+    }
+    base.hostname = estado.direcciones[0];
+  }
+  return base;
+}
+
 async function copiarEnlaceIncidencia(id) {
   let base;
   try {
-    base = new URL(API_BASE || location.origin);
-    const host = base.hostname.replace(/^\[|\]$/g, "");
-    if (window.__TAURI__?.core?.invoke && ["127.0.0.1", "localhost", "::1"].includes(host)) {
-      if (!esServidorLocalIntegrado(API_BASE)) {
-        throw new Error("El servidor seleccionado solo usa una dirección local y no se puede compartir por red.");
-      }
-      const estado = interpretarEstadoRed(
-        await window.__TAURI__.core.invoke("backend_lan_status"),
-      );
-      if (!estado.activo || !estado.direcciones.length) {
-        throw new Error("Activa el acceso desde la red local en Servidor para compartir este enlace.");
-      }
-      base.hostname = estado.direcciones[0];
-    }
+    base = await obtenerBaseCompartible();
   } catch (error) {
     elementos.exportStatus.textContent = error.message || "No se pudo preparar el enlace compartido.";
     elementos.exportStatus.hidden = false;
@@ -717,6 +726,25 @@ async function copiarEnlaceIncidencia(id) {
     elementos.exportStatus.hidden = false;
   } catch {
     window.prompt("Copia el enlace a la incidencia:", textoEnlace);
+  }
+}
+
+async function copiarEnlaceVista() {
+  try {
+    const enlace = new URL("/", await obtenerBaseCompartible());
+    enlace.search = location.search;
+    const textoEnlace = enlace.toString();
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error("El portapapeles no está disponible.");
+      await navigator.clipboard.writeText(textoEnlace);
+      elementos.exportStatus.textContent = "Enlace a la vista copiado.";
+      elementos.exportStatus.hidden = false;
+    } catch {
+      window.prompt("Copia el enlace a esta vista:", textoEnlace);
+    }
+  } catch (error) {
+    elementos.exportStatus.textContent = error.message || "No se pudo preparar el enlace a la vista.";
+    elementos.exportStatus.hidden = false;
   }
 }
 
@@ -762,12 +790,41 @@ async function reintentarServidorLocal() {
   }
 }
 
-function actualizarBusquedaEnUrl() {
+function actualizarFiltrosEnUrl(guardarEnHistorial = false) {
   const url = new URL(location.href);
-  const consulta = elementos.searchInput.value.trim();
-  if (consulta) url.searchParams.set("buscar", consulta);
-  else url.searchParams.delete("buscar");
-  history.replaceState(null, "", url);
+  const filtros = [
+    ["buscar", elementos.searchInput.value.trim()],
+    ["estado", elementos.stateFilter.value],
+    ["sincronizacion", elementos.syncFilter.value],
+    ["orden", elementos.sortFilter.value],
+  ];
+  for (const [parametro, valor] of filtros) {
+    if (valor) url.searchParams.set(parametro, valor);
+    else url.searchParams.delete(parametro);
+  }
+  if (url.href === location.href) return;
+  if (guardarEnHistorial) history.pushState(null, "", url);
+  else history.replaceState(null, "", url);
+}
+
+function restaurarFiltrosDesdeUrl(usarPreferenciaOrden = false) {
+  const parametros = new URLSearchParams(location.search);
+  elementos.searchInput.value = parametros.get("buscar") || "";
+  const estado = parametros.get("estado");
+  elementos.stateFilter.value = Object.prototype.hasOwnProperty.call(ESTADOS, estado) ? estado : "";
+  const sincronizacion = parametros.get("sincronizacion");
+  elementos.syncFilter.value = ["sincronizada", "pendiente", "conflicto", "eliminando"]
+    .includes(sincronizacion) ? sincronizacion : "";
+  const ordenes = ["recientes", "titulo_asc", "titulo_desc", "estado"];
+  const orden = parametros.get("orden");
+  if (ordenes.includes(orden)) {
+    elementos.sortFilter.value = orden;
+  } else if (usarPreferenciaOrden) {
+    const guardado = leerPreferencia("bitacora-orden");
+    elementos.sortFilter.value = ordenes.includes(guardado) ? guardado : "recientes";
+  } else {
+    elementos.sortFilter.value = "recientes";
+  }
 }
 
 function fechaLocalDeArchivo(fecha = new Date()) {
@@ -866,10 +923,15 @@ async function exportarCsv() {
 }
 
 async function dibujar(notificarOtrasPestanas = false, incidenciaId = null, sustituyeTodo = false) {
+  const versionActual = ++versionDibujo;
+  if (notificarOtrasPestanas) {
+    notificarPestanas("actualizar", { incidenciaId, sustituyeTodo });
+  }
   const [filasIncidencias, pendientes] = await Promise.all([
     leerTodo("incidencias"),
     leerTodo("pendientes"),
   ]);
+  if (versionActual !== versionDibujo) return;
   const pendientesPorId = agruparPendientes(pendientes);
   const incidencias = ordenarIncidencias(filasIncidencias);
   const consulta = elementos.searchInput.value.trim();
@@ -920,9 +982,6 @@ async function dibujar(notificarOtrasPestanas = false, incidenciaId = null, sust
 
   for (const incidencia of visibles.slice(0, limiteIncidenciasVisibles)) {
     elementos.issueList.append(crearTarjeta(incidencia, pendientesPorId.get(incidencia.id) || []));
-  }
-  if (notificarOtrasPestanas) {
-    notificarPestanas("actualizar", { incidenciaId, sustituyeTodo });
   }
 }
 
@@ -1620,10 +1679,13 @@ async function guardarEventos(eventos, cursor) {
   const meta = tx.objectStore("meta");
   const cola = await solicitud(pendientes.getAll());
   const idsConCambios = new Set(cola.map((fila) => fila.cambio.id));
+  let marcaActualizacion = Date.now();
   for (const evento of eventos) {
+    const actualizada = marcaActualizacion;
+    marcaActualizacion += 1;
     if (idsConCambios.has(evento.id)) continue;
     if (evento.incidencia) {
-      incidencias.put({ ...evento.incidencia, actualizada: Date.now() });
+      incidencias.put({ ...evento.incidencia, actualizada });
     } else {
       incidencias.delete(evento.id);
     }
@@ -2010,26 +2072,30 @@ window.addEventListener("appinstalled", () => {
   elementos.exportStatus.hidden = false;
 });
 elementos.csvExportButton.addEventListener("click", exportarCsv);
+document.querySelector("#copy-view-link-button").addEventListener("click", copiarEnlaceVista);
 elementos.loadMoreButton.addEventListener("click", () => {
   limiteIncidenciasVisibles += 50;
   dibujar();
 });
 elementos.searchInput.addEventListener("input", () => {
   limiteIncidenciasVisibles = 50;
-  actualizarBusquedaEnUrl();
+  actualizarFiltrosEnUrl();
   dibujar();
 });
 elementos.stateFilter.addEventListener("change", () => {
   limiteIncidenciasVisibles = 50;
+  actualizarFiltrosEnUrl(true);
   dibujar();
 });
 elementos.syncFilter.addEventListener("change", () => {
   limiteIncidenciasVisibles = 50;
+  actualizarFiltrosEnUrl(true);
   dibujar();
 });
 elementos.sortFilter.addEventListener("change", () => {
   limiteIncidenciasVisibles = 50;
   guardarPreferencia("bitacora-orden", elementos.sortFilter.value);
+  actualizarFiltrosEnUrl(true);
   dibujar();
 });
 elementos.stateSummary.addEventListener("click", (evento) => {
@@ -2037,14 +2103,20 @@ elementos.stateSummary.addEventListener("click", (evento) => {
   if (!boton) return;
   elementos.stateFilter.value = boton.dataset.state;
   limiteIncidenciasVisibles = 50;
+  actualizarFiltrosEnUrl(true);
   dibujar();
+});
+window.addEventListener("popstate", () => {
+  restaurarFiltrosDesdeUrl();
+  limiteIncidenciasVisibles = 50;
+  dibujar().catch((error) => actualizarEstado("error", error.message));
 });
 document.querySelector("#clear-filters").addEventListener("click", () => {
   limiteIncidenciasVisibles = 50;
   elementos.searchInput.value = "";
   elementos.stateFilter.value = "";
   elementos.syncFilter.value = "";
-  actualizarBusquedaEnUrl();
+  actualizarFiltrosEnUrl(true);
   dibujar();
   elementos.searchInput.focus();
 });
@@ -2134,11 +2206,8 @@ window.addEventListener("pageshow", () => {
 async function iniciar() {
   try {
     await actualizarProteccionAlmacenamiento();
-    const ordenGuardado = leerPreferencia("bitacora-orden");
-    if (["recientes", "titulo_asc", "titulo_desc", "estado"].includes(ordenGuardado)) {
-      elementos.sortFilter.value = ordenGuardado;
-    }
-    elementos.searchInput.value = new URLSearchParams(location.search).get("buscar") || "";
+    restaurarFiltrosDesdeUrl(true);
+    actualizarFiltrosEnUrl();
     db = await abrirBaseDeDatos();
     if (reiniciarCursorAlIniciar) {
       await reiniciarCursorServidor();

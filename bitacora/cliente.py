@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -32,6 +33,14 @@ ESTADOS_SINCRONIZACION = ("sincronizada", "pendiente", "conflicto", "eliminando"
 ETIQUETAS_ESTADO = {"abierta": "Abierta", "en_curso": "En curso", "cerrada": "Cerrada"}
 TIEMPO_ESPERA_HTTP = 10
 HTTP_REINTENTABLES = frozenset({408, 429, 500, 502, 503, 504})
+
+
+def normalizar_busqueda(texto):
+    descompuesto = unicodedata.normalize("NFD", str(texto).casefold())
+    return "".join(
+        caracter for caracter in descompuesto
+        if unicodedata.category(caracter) != "Mn"
+    )
 
 
 def editar(ruta, titulo, descripcion="", estado="abierta", incidencia_id=None):
@@ -71,13 +80,14 @@ def clasificar_sincronizacion(incidencia, pendientes):
 
 def ordenar_incidencias(incidencias, orden):
     if orden == "titulo":
-        return sorted(incidencias, key=lambda item: (item["titulo"].casefold(), item["id"]))
+        return sorted(incidencias, key=lambda item: (normalizar_busqueda(item["titulo"]), item["id"]))
     if orden == "titulo-desc":
         por_id = sorted(incidencias, key=lambda item: item["id"])
-        return sorted(por_id, key=lambda item: item["titulo"].casefold(), reverse=True)
+        return sorted(por_id, key=lambda item: normalizar_busqueda(item["titulo"]), reverse=True)
     if orden == "estado":
         return sorted(incidencias, key=lambda item: (
-            ETIQUETAS_ESTADO[item["estado"]].casefold(), item["titulo"].casefold(), item["id"],
+            normalizar_busqueda(ETIQUETAS_ESTADO[item["estado"]]),
+            normalizar_busqueda(item["titulo"]), item["id"],
         ))
     return sorted(incidencias, key=lambda item: item["id"])
 
@@ -93,7 +103,7 @@ def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
             for fila in db.execute("SELECT * FROM pendientes ORDER BY orden")
         ]
 
-    criterio = buscar.strip().casefold() if buscar else ""
+    criterio = normalizar_busqueda(buscar.strip()) if buscar else ""
     if not criterio and estado is None and sincronizacion is None:
         return {"incidencias": ordenar_incidencias(incidencias, orden), "pendientes": pendientes}
 
@@ -113,7 +123,12 @@ def consultar(ruta, buscar=None, estado=None, sincronizacion=None, orden="id"):
         ) != sincronizacion:
             continue
         if any(
-            (not criterio or criterio in f"{incidencia_id} {item.get('titulo', '')} {item.get('descripcion', '')}".casefold())
+            (
+                not criterio
+                or criterio in normalizar_busqueda(
+                    f"{incidencia_id} {item.get('titulo', '')} {item.get('descripcion', '')}"
+                )
+            )
             and (estado is None or item.get("estado") == estado)
             for item in candidatos
         ):
@@ -806,7 +821,7 @@ def main():
     resolutor.add_argument("--descripcion")
     resolutor.add_argument("--estado", choices=ESTADOS)
     listado = comandos.add_parser("listar")
-    listado.add_argument("--buscar", help="busca en IDs, títulos y descripciones locales")
+    listado.add_argument("--buscar", help="busca sin distinguir mayúsculas ni tildes")
     listado.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     listado.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                          help="filtra por estado de sincronización")
@@ -816,7 +831,7 @@ def main():
     exportar.add_argument("archivo")
     exportar_csv_parser = comandos.add_parser("exportar-csv")
     exportar_csv_parser.add_argument("archivo")
-    exportar_csv_parser.add_argument("--buscar", help="busca en IDs, títulos y descripciones locales")
+    exportar_csv_parser.add_argument("--buscar", help="busca sin distinguir mayúsculas ni tildes")
     exportar_csv_parser.add_argument("--estado", choices=ESTADOS, help="filtra por estado local")
     exportar_csv_parser.add_argument("--sincronizacion", choices=ESTADOS_SINCRONIZACION,
                                      help="filtra por estado de sincronización")
